@@ -12,7 +12,6 @@ constexpr const wchar_t* kClsConfirmDlg = L"VEIL_ConfirmDialog";
 constexpr const wchar_t* kClsColorDlg   = L"VEIL_HsvColorDialog";
 constexpr const wchar_t* kClsRuleDlg    = L"VEIL_RuleEditorDialog";
 constexpr UINT_PTR kCaretTimerId        = 701;
-constexpr UINT_PTR kModalAnimTimerId    = 702;
 
 bool PtInRectF(D2D1_RECT_F r, float x, float y) noexcept {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
@@ -36,7 +35,8 @@ RECT CenterRectOverParent(HWND parent, int w, int h) {
     return ClampRectToNearestMonitor(RECT{cx - w / 2, cy - h / 2, cx - w / 2 + w, cy - h / 2 + h}, true, w, h);
 }
 
-void RunModalLoop(HWND parent, HWND dlg, bool& doneFlag) {
+template <typename StateT>
+void RunModalLoop(HWND parent, HWND dlg, StateT& state) {
     bool reEnableParent = false;
     if (parent && ::IsWindow(parent) && ::IsWindowEnabled(parent)) {
         ::EnableWindow(parent, FALSE);
@@ -45,15 +45,37 @@ void RunModalLoop(HWND parent, HWND dlg, bool& doneFlag) {
     ::ShowWindow(dlg, SW_SHOW);
     ::SetForegroundWindow(dlg);
 
+    FramePacer pacer;
     MSG msg = {};
-    while (!doneFlag && ::IsWindow(dlg)) {
-        BOOL gm = ::GetMessageW(&msg, nullptr, 0, 0);
-        if (gm <= 0) {
-            if (gm == 0) ::PostQuitMessage(static_cast<int>(msg.wParam));
-            break;
+    while (!state.done && ::IsWindow(dlg)) {
+        if (!state.IsAnimating()) {
+            pacer.Reset();
+            BOOL gm = ::GetMessageW(&msg, nullptr, 0, 0);
+            if (gm <= 0) {
+                if (gm == 0) ::PostQuitMessage(static_cast<int>(msg.wParam));
+                break;
+            }
+            ::TranslateMessage(&msg);
+            ::DispatchMessageW(&msg);
+        } else {
+            bool quitReceived = false;
+            while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    ::PostQuitMessage(static_cast<int>(msg.wParam));
+                    quitReceived = true;
+                    break;
+                }
+                ::TranslateMessage(&msg);
+                ::DispatchMessageW(&msg);
+                if (state.done || !::IsWindow(dlg)) break;
+            }
+            if (quitReceived || state.done || !::IsWindow(dlg)) break;
+
+            if (state.IsAnimating()) {
+                float dt = pacer.WaitNextFrame(dlg);
+                state.TickFrame(dlg, dt);
+            }
         }
-        ::TranslateMessage(&msg);
-        ::DispatchMessageW(&msg);
     }
 
     if (reEnableParent && ::IsWindow(parent)) {
@@ -82,14 +104,22 @@ struct ConfirmDlgState {
     int hoverBtn = 0; // 1=Cancel, 2=Confirm
     float hoverAnim[2] = {};
     bool animRunning = false;
+    bool mouseTracked = false;
     D2D1_RECT_F rcCancel = {};
     D2D1_RECT_F rcConfirm = {};
 
-    void EnsureAnim(HWND hwnd) {
-        if (!animRunning && hwnd) {
-            ::SetTimer(hwnd, kModalAnimTimerId, 16, nullptr);
-            animRunning = true;
-        }
+    bool IsAnimating() const noexcept { return animRunning; }
+    void StartAnim() noexcept { animRunning = true; }
+
+    void TickFrame(HWND hwnd, float dtSec) {
+        if (!animRunning) return;
+        float dt = std::clamp(dtSec, 0.0005f, 0.05f);
+        bool any = false;
+        if (SmoothToward(hoverAnim[0], hoverBtn == 1 ? 1.0f : 0.0f, dt, 20.0f, 0.004f)) any = true;
+        if (SmoothToward(hoverAnim[1], hoverBtn == 2 ? 1.0f : 0.0f, dt, 20.0f, 0.004f)) any = true;
+        Paint(hwnd);
+        ::ValidateRect(hwnd, nullptr);
+        if (!any) animRunning = false;
     }
 
     void Paint(HWND hwnd) {
@@ -108,10 +138,9 @@ struct ConfirmDlgState {
 
         // Top accent glow line
         uint32_t accent = danger ? palette::kDangerRose : palette::kAccentBlue;
-        ComPtr<ID2D1SolidColorBrush> accentBr, titleBr, bodyBr;
-        rt->CreateSolidColorBrush(ArgbToD2D(accent), accentBr.Put());
-        rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), titleBr.Put());
-        rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), bodyBr.Put());
+        auto accentBr = engine->GetSolidBrush(rt, accent);
+        auto titleBr = engine->GetSolidBrush(rt, palette::kTextPrimary);
+        auto bodyBr = engine->GetSolidBrush(rt, palette::kTextSecondary);
         if (accentBr) {
             rt->FillRectangle(D2D1::RectF(0, 0, fw, 3.0f * s), accentBr.Get());
         }
@@ -119,8 +148,7 @@ struct ConfirmDlgState {
         auto titleFmt = engine->CreateTextFormat(15.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         auto bodyFmt = engine->CreateTextFormat(13.0f * s, DWRITE_FONT_WEIGHT_REGULAR,
-                                                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        if (bodyFmt) bodyFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                                                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false, true);
 
         float pad = 22.0f * s;
         if (titleFmt && titleBr) {
@@ -166,24 +194,25 @@ LRESULT CALLBACK ConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ::EndPaint(hwnd, &ps);
             return 0;
         }
-        case WM_TIMER:
-            if (wp == kModalAnimTimerId) {
-                bool any = false;
-                if (SmoothToward(st->hoverAnim[0], st->hoverBtn == 1 ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
-                if (SmoothToward(st->hoverAnim[1], st->hoverBtn == 2 ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
-                if (!any) { ::KillTimer(hwnd, kModalAnimTimerId); st->animRunning = false; }
-                else ::InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            break;
         case WM_MOUSEMOVE: {
+            if (!st->mouseTracked) {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                if (::TrackMouseEvent(&tme)) st->mouseTracked = true;
+            }
             float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
             float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
             int prev = st->hoverBtn;
             st->hoverBtn = PtInRectF(st->rcCancel, x, y) ? 1 : (PtInRectF(st->rcConfirm, x, y) ? 2 : 0);
-            if (st->hoverBtn != prev) { st->EnsureAnim(hwnd); ::InvalidateRect(hwnd, nullptr, FALSE); }
+            if (st->hoverBtn != prev) st->StartAnim();
             return 0;
         }
+        case WM_MOUSELEAVE:
+            st->mouseTracked = false;
+            if (st->hoverBtn != 0) {
+                st->hoverBtn = 0;
+                st->StartAnim();
+            }
+            return 0;
         case WM_LBUTTONDOWN: {
             float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
             float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
@@ -210,7 +239,6 @@ LRESULT CALLBACK ConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case WM_DESTROY:
-            ::KillTimer(hwnd, kModalAnimTimerId);
             st->animRunning = false;
             st->canvas.Release();
             return 0;
@@ -250,14 +278,22 @@ struct ColorDlgState {
     int hoverBtn = 0; // 1=Cancel, 2=OK
     float hoverAnim[2] = {};
     bool animRunning = false;
+    bool mouseTracked = false;
     bool done = false;
     bool accepted = false;
 
-    void EnsureAnim(HWND hwnd) {
-        if (!animRunning && hwnd) {
-            ::SetTimer(hwnd, kModalAnimTimerId, 16, nullptr);
-            animRunning = true;
-        }
+    bool IsAnimating() const noexcept { return animRunning || dragMode != 0; }
+    void StartAnim() noexcept { animRunning = true; }
+
+    void TickFrame(HWND hwnd, float dtSec) {
+        if (!animRunning && dragMode == 0) return;
+        float dt = std::clamp(dtSec, 0.0005f, 0.05f);
+        bool any = false;
+        if (SmoothToward(hoverAnim[0], hoverBtn == 1 ? 1.0f : 0.0f, dt, 20.0f, 0.004f)) any = true;
+        if (SmoothToward(hoverAnim[1], hoverBtn == 2 ? 1.0f : 0.0f, dt, 20.0f, 0.004f)) any = true;
+        Paint(hwnd);
+        ::ValidateRect(hwnd, nullptr);
+        if (!any && dragMode == 0) animRunning = false;
     }
 
     D2D1_RECT_F rcSv = {};
@@ -351,10 +387,9 @@ struct ColorDlgState {
         // Title
         auto titleFmt = engine->CreateTextFormat(14.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        ComPtr<ID2D1SolidColorBrush> titleBr, whiteBr, darkBr;
-        rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), titleBr.Put());
-        rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.95f), whiteBr.Put());
-        rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.75f), darkBr.Put());
+        auto titleBr = engine->GetSolidBrush(rt, palette::kTextPrimary);
+        auto whiteBr = engine->GetSolidBrush(rt, D2D1::ColorF(1, 1, 1, 0.95f));
+        auto darkBr = engine->GetSolidBrush(rt, D2D1::ColorF(0, 0, 0, 0.75f));
 
         std::wstring titleStr = Tr(lang, StrId::ColorPickerTitle);
         if (titleFmt && titleBr) {
@@ -368,7 +403,7 @@ struct ColorDlgState {
             ScopedRoundedClip clip(engine->D2DFactory(), rt, D2D1::RoundedRect(rcSv, 8.0f * s, 8.0f * s));
             rt->DrawBitmap(svBitmap.Get(), rcSv, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
-        DrawGlassCard(rt, rcSv, 8.0f * s, 0x00000000, palette::kBorderStrong, 1.0f);
+        DrawGlassCard(rt, *engine, rcSv, 8.0f * s, 0x00000000, palette::kBorderStrong, 1.0f);
 
         // Reticle on SV square
         float rx = rcSv.left + sat * (rcSv.right - rcSv.left);
@@ -390,7 +425,7 @@ struct ColorDlgState {
         // Swatch preview + Hex D2DTextBox
         float rowY = rcHue.bottom + 14.0f * s;
         D2D1_RECT_F swatchRc = D2D1::RectF(pad, rowY, pad + 56.0f * s, rowY + 32.0f * s);
-        DrawGlassCard(rt, swatchRc, 7.0f * s, currentArgb, palette::kBorderStrong, 1.2f);
+        DrawGlassCard(rt, *engine, swatchRc, 7.0f * s, currentArgb, palette::kBorderStrong, 1.2f);
 
         hexInput.bounds = D2D1::RectF(swatchRc.right + 10.0f * s, rowY, fw - pad, rowY + 32.0f * s);
         hexInput.Draw(rt, *engine, s, caretVisible);
@@ -403,7 +438,7 @@ struct ColorDlgState {
             float px = pad + i * (preW + gap);
             rcPresets[i] = D2D1::RectF(px, preY, px + preW, preY + 24.0f * s);
             bool sel = ((currentArgb & 0x00FFFFFFu) == (kPresets[i] & 0x00FFFFFFu));
-            DrawGlassCard(rt, rcPresets[i], 6.0f * s, kPresets[i],
+            DrawGlassCard(rt, *engine, rcPresets[i], 6.0f * s, kPresets[i],
                           sel ? 0xFFFFFFFF : palette::kBorderSubtle, sel ? 1.8f : 1.0f);
         }
 
@@ -453,12 +488,6 @@ LRESULT CALLBACK ColorDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == kCaretTimerId) {
                 st->caretVisible = !st->caretVisible;
                 if (st->hexInput.focused) ::InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (wp == kModalAnimTimerId) {
-                bool any = false;
-                if (SmoothToward(st->hoverAnim[0], st->hoverBtn == 1 ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
-                if (SmoothToward(st->hoverAnim[1], st->hoverBtn == 2 ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
-                if (!any) { ::KillTimer(hwnd, kModalAnimTimerId); st->animRunning = false; }
-                else ::InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         case WM_PAINT: {
@@ -469,6 +498,10 @@ LRESULT CALLBACK ColorDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_MOUSEMOVE: {
+            if (!st->mouseTracked) {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                if (::TrackMouseEvent(&tme)) st->mouseTracked = true;
+            }
             float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
             float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
             if (st->dragMode != 0) {
@@ -478,9 +511,16 @@ LRESULT CALLBACK ColorDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             int prev = st->hoverBtn;
             st->hoverBtn = PtInRectF(st->rcCancel, x, y) ? 1 : (PtInRectF(st->rcOk, x, y) ? 2 : 0);
-            if (st->hoverBtn != prev) { st->EnsureAnim(hwnd); ::InvalidateRect(hwnd, nullptr, FALSE); }
+            if (st->hoverBtn != prev) st->StartAnim();
             return 0;
         }
+        case WM_MOUSELEAVE:
+            st->mouseTracked = false;
+            if (st->hoverBtn != 0) {
+                st->hoverBtn = 0;
+                st->StartAnim();
+            }
+            return 0;
         case WM_LBUTTONDOWN: {
             float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
             float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
@@ -555,7 +595,6 @@ LRESULT CALLBACK ColorDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_DESTROY:
             ::KillTimer(hwnd, kCaretTimerId);
-            ::KillTimer(hwnd, kModalAnimTimerId);
             st->animRunning = false;
             st->svBitmap.Reset();
             st->hueBitmap.Reset();
@@ -609,14 +648,26 @@ struct RuleDlgState {
     float hoverBtnAnim[2] = {};
     float hoverPillAnim[5] = {};
     bool animRunning = false;
+    bool mouseTracked = false;
     bool done = false;
     bool accepted = false;
 
-    void EnsureAnim(HWND hwnd) {
-        if (!animRunning && hwnd) {
-            ::SetTimer(hwnd, kModalAnimTimerId, 16, nullptr);
-            animRunning = true;
+    bool IsAnimating() const noexcept { return animRunning; }
+    void StartAnim() noexcept { animRunning = true; }
+
+    void TickFrame(HWND hwnd, float dtSec) {
+        if (!animRunning) return;
+        float dt = std::clamp(dtSec, 0.0005f, 0.05f);
+        bool any = false;
+        if (SmoothToward(toggleAnim, ruleEnabled ? 1.0f : 0.0f, dt, 22.0f, 0.004f)) any = true;
+        if (SmoothToward(hoverBtnAnim[0], hoverId == 1 ? 1.0f : 0.0f, dt, 20.0f, 0.004f)) any = true;
+        if (SmoothToward(hoverBtnAnim[1], hoverId == 2 ? 1.0f : 0.0f, dt, 20.0f, 0.004f)) any = true;
+        for (int i = 0; i < 5; ++i) {
+            if (SmoothToward(hoverPillAnim[i], hoverId == (10 + i) ? 1.0f : 0.0f, dt, 20.0f, 0.004f)) any = true;
         }
+        Paint(hwnd);
+        ::ValidateRect(hwnd, nullptr);
+        if (!any) animRunning = false;
     }
 
     D2D1_RECT_F rcToggle = {};
@@ -657,10 +708,9 @@ struct RuleDlgState {
 
         rt->Clear(ArgbToD2D(palette::kBgElevated));
 
-        ComPtr<ID2D1SolidColorBrush> accentBr, titleBr, lblBr;
-        rt->CreateSolidColorBrush(ArgbToD2D(palette::kAccentBlue), accentBr.Put());
-        rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), titleBr.Put());
-        rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), lblBr.Put());
+        auto accentBr = engine->GetSolidBrush(rt, palette::kAccentBlue);
+        auto titleBr = engine->GetSolidBrush(rt, palette::kTextPrimary);
+        auto lblBr = engine->GetSolidBrush(rt, palette::kTextSecondary);
         if (accentBr) rt->FillRectangle(D2D1::RectF(0, 0, fw, 3.0f * s), accentBr.Get());
 
         auto titleFmt = engine->CreateTextFormat(15.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
@@ -715,12 +765,11 @@ struct RuleDlgState {
                           D2D1::RectF(pad, y + 2.0f * s, fw - pad - 60.0f * s, y + 26.0f * s), titleBr.Get());
         }
         rcToggle = D2D1::RectF(fw - pad - 44.0f * s, y + 2.0f * s, fw - pad, y + 24.0f * s);
-        DrawToggleSwitch(rt, rcToggle, ruleEnabled, hoverId == 3, palette::kSuccessGreen, toggleAnim);
+        DrawToggleSwitch(rt, *engine, rcToggle, ruleEnabled, hoverId == 3, palette::kSuccessGreen, toggleAnim);
 
         // Validation hint if user tries to save with empty process & title
         if (validationError) {
-            ComPtr<ID2D1SolidColorBrush> errBr;
-            rt->CreateSolidColorBrush(ArgbToD2D(palette::kDangerRose), errBr.Put());
+            auto errBr = engine->GetSolidBrush(rt, palette::kDangerRose);
             std::wstring errMsg = Tr(lang, StrId::RuleValidationError);
             if (lblFmt && errBr) {
                 rt->DrawTextW(errMsg.c_str(), static_cast<UINT32>(errMsg.size()), lblFmt.Get(),
@@ -760,16 +809,6 @@ LRESULT CALLBACK RuleDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == kCaretTimerId) {
                 st->caretVisible = !st->caretVisible;
                 ::InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (wp == kModalAnimTimerId) {
-                bool any = false;
-                if (SmoothToward(st->toggleAnim, st->ruleEnabled ? 1.0f : 0.0f, 0.016f, 22.0f, 0.004f)) any = true;
-                if (SmoothToward(st->hoverBtnAnim[0], st->hoverId == 1 ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
-                if (SmoothToward(st->hoverBtnAnim[1], st->hoverId == 2 ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
-                for (int i = 0; i < 5; ++i) {
-                    if (SmoothToward(st->hoverPillAnim[i], st->hoverId == (10 + i) ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
-                }
-                if (!any) { ::KillTimer(hwnd, kModalAnimTimerId); st->animRunning = false; }
-                else ::InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         case WM_PAINT: {
@@ -780,6 +819,10 @@ LRESULT CALLBACK RuleDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_MOUSEMOVE: {
+            if (!st->mouseTracked) {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                if (::TrackMouseEvent(&tme)) st->mouseTracked = true;
+            }
             float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
             float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
             int prev = st->hoverId;
@@ -792,9 +835,16 @@ LRESULT CALLBACK RuleDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (PtInRectF(st->rcStylePills[i], x, y)) { st->hoverId = 10 + i; break; }
                 }
             }
-            if (st->hoverId != prev) { st->EnsureAnim(hwnd); ::InvalidateRect(hwnd, nullptr, FALSE); }
+            if (st->hoverId != prev) st->StartAnim();
             return 0;
         }
+        case WM_MOUSELEAVE:
+            st->mouseTracked = false;
+            if (st->hoverId != 0) {
+                st->hoverId = 0;
+                st->StartAnim();
+            }
+            return 0;
         case WM_LBUTTONDOWN: {
             float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
             float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
@@ -803,8 +853,7 @@ LRESULT CALLBACK RuleDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (st->titleBox.HitTest(x, y)) { st->FocusIndex(2); st->validationError = false; ::InvalidateRect(hwnd, nullptr, FALSE); }
             else if (PtInRectF(st->rcToggle, x, y)) {
                 st->ruleEnabled = !st->ruleEnabled;
-                st->EnsureAnim(hwnd);
-                ::InvalidateRect(hwnd, nullptr, FALSE);
+                st->StartAnim();
             } else if (PtInRectF(st->rcCancel, x, y)) {
                 st->accepted = false;
                 st->done = true;
@@ -896,7 +945,6 @@ LRESULT CALLBACK RuleDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_DESTROY:
             ::KillTimer(hwnd, kCaretTimerId);
-            ::KillTimer(hwnd, kModalAnimTimerId);
             st->animRunning = false;
             st->canvas.Release();
             return 0;
@@ -960,7 +1008,7 @@ bool ShowThemedConfirmDialog(
 
     ApplyDwmFramelessStyle(dlg, true, RGB(58, 78, 114));
     SetWindowCaptureExclusion(dlg, excludeFromCapture);
-    RunModalLoop(parent, dlg, state.done);
+    RunModalLoop(parent, dlg, state);
     return state.accepted;
 }
 
@@ -1004,7 +1052,7 @@ bool ShowHsvColorPickerDialog(
     ApplyDwmFramelessStyle(dlg, true, RGB(64, 96, 148));
     SetWindowCaptureExclusion(dlg, excludeFromCapture);
     ::SetTimer(dlg, kCaretTimerId, 530, nullptr);
-    RunModalLoop(parent, dlg, state.done);
+    RunModalLoop(parent, dlg, state);
 
     if (state.accepted) {
         inOutArgb = state.currentArgb | 0xFF000000u;
@@ -1056,7 +1104,7 @@ bool ShowRuleEditorDialog(
     ApplyDwmFramelessStyle(dlg, true, RGB(64, 96, 148));
     SetWindowCaptureExclusion(dlg, excludeFromCapture);
     ::SetTimer(dlg, kCaretTimerId, 530, nullptr);
-    RunModalLoop(parent, dlg, state.done);
+    RunModalLoop(parent, dlg, state);
 
     if (state.accepted) {
         std::string name = TrimAscii(WideToUtf8(state.nameBox.text));

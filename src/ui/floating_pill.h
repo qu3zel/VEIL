@@ -45,14 +45,16 @@ public:
     void SetCaptureExcluded(bool exclude);
     void UpdateStatus(int activeShieldCount, bool panicActive, bool desktopIconsHidden);
 
+    bool IsAnimating() const noexcept;
+    void TickFrame(float dtSec);
+
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT HandleMsg(UINT msg, WPARAM wp, LPARAM lp);
     void ComputeDimensions(int& outW, int& outH) const;
     void Render();
     int HitTestButton(float x, float y) const;
-    void EnsureAnimRunning();
-    void StepAnim();
+    void EnsureAnimRunning() noexcept;
 
     D2DEngine& engine_;
     LayeredSurface surface_;
@@ -73,8 +75,6 @@ private:
     float panicAnim_ = 0.0f;
     float presentAnim_ = 0.0f;
     bool animRunning_ = false;
-    LARGE_INTEGER lastTick_ = {};
-    LARGE_INTEGER perfFreq_ = {};
     bool dragging_ = false;
     bool movedDuringDrag_ = false;
     POINT dragStartCursor_ = {};

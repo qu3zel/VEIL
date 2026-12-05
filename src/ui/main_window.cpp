@@ -10,9 +10,7 @@ namespace {
 
 constexpr const wchar_t* kClsMainWindow = L"VEIL_StudioMainWindow";
 constexpr UINT_PTR kTimerCaret          = 101;
-constexpr UINT_PTR kTimerTourAnim       = 102;
 constexpr UINT_PTR kTimerPeekPoll       = 103;
-constexpr UINT_PTR kTimerUiAnim         = 104;
 
 enum ClickAction {
     kActNone = 0,
@@ -89,10 +87,7 @@ MainWindow::MainWindow(
       tracker_(tracker),
       hotkeys_(hotkeys),
       pill_(pill),
-      tray_(tray) {
-    ::QueryPerformanceFrequency(&perfFreq_);
-    ::QueryPerformanceCounter(&lastAnimTick_);
-}
+      tray_(tray) {}
 
 bool MainWindow::Create(HINSTANCE hInst, bool startMinimized, bool recoveredIconsNotice) {
     hInst_ = hInst;
@@ -232,9 +227,7 @@ bool MainWindow::Create(HINSTANCE hInst, bool startMinimized, bool recoveredIcon
 void MainWindow::Destroy() {
     if (hwnd_) {
         ::KillTimer(hwnd_, kTimerCaret);
-        ::KillTimer(hwnd_, kTimerTourAnim);
         ::KillTimer(hwnd_, kTimerPeekPoll);
-        ::KillTimer(hwnd_, kTimerUiAnim);
         uiAnimRunning_ = false;
         hotkeys_.UnregisterAll();
         tracker_.StopHooks();
@@ -317,36 +310,59 @@ float MainWindow::TrackToggleAnim(uint64_t key, bool on) {
     return it->second.val;
 }
 
-void MainWindow::EnsureUiAnimRunning() {
-    if (!hwnd_ || !::IsWindow(hwnd_) || uiAnimRunning_) return;
-    ::QueryPerformanceCounter(&lastAnimTick_);
-    ::SetTimer(hwnd_, kTimerUiAnim, 16, nullptr);
-    uiAnimRunning_ = true;
+bool MainWindow::IsAnimating() const noexcept {
+    if (!hwnd_ || !::IsWindow(hwnd_) || !::IsWindowVisible(hwnd_) || ::IsIconic(hwnd_)) {
+        return false;
+    }
+    return uiAnimRunning_ || tourActive_ || sliderOverlayDirty_;
 }
 
-void MainWindow::StepUiAnimations() {
-    LARGE_INTEGER now = {};
-    ::QueryPerformanceCounter(&now);
-    float dt = (perfFreq_.QuadPart > 0)
-        ? static_cast<float>(now.QuadPart - lastAnimTick_.QuadPart) / static_cast<float>(perfFreq_.QuadPart)
-        : 0.016f;
-    lastAnimTick_ = now;
-    dt = std::clamp(dt, 0.002f, 0.05f);
+void MainWindow::EnsureUiAnimRunning() noexcept {
+    if (hwnd_ && ::IsWindow(hwnd_)) {
+        uiAnimRunning_ = true;
+        animRequestedDuringPaint_ = true;
+    }
+}
 
+void MainWindow::TickFrame(float dtSec) {
+    if (!hwnd_ || !::IsWindow(hwnd_)) {
+        uiAnimRunning_ = false;
+        sliderOverlayDirty_ = false;
+        return;
+    }
+    if (!::IsWindowVisible(hwnd_) || ::IsIconic(hwnd_)) {
+        if (sliderOverlayDirty_) {
+            overlays_.SetDefaultStyle(config_.ActiveProfile().style);
+            sliderOverlayDirty_ = false;
+        }
+        if (!tourActive_) {
+            uiAnimRunning_ = false;
+        }
+        return;
+    }
+
+    float dt = std::clamp(dtSec, 0.0005f, 0.05f);
     bool any = false;
+
+    if (sliderOverlayDirty_) {
+        overlays_.SetDefaultStyle(config_.ActiveProfile().style);
+        sliderOverlayDirty_ = false;
+        any = true;
+    }
+
     if (SmoothToward(animTabSlot_, static_cast<float>(activeTab_), dt, 20.0f, 0.004f)) any = true;
     if (SmoothToward(animTabAlpha_, 1.0f, dt, 18.0f, 0.004f)) any = true;
-    if (SmoothToward(animTabSlideDip_, 0.0f, dt, 22.0f, 0.08f)) any = true;
+    if (SmoothToward(animTabSlideDip_, 0.0f, dt, 22.0f, 0.06f)) any = true;
 
-    if (SmoothToward(scrollOffsetY_, std::clamp(targetScrollY_, 0.0f, maxScrollY_), dt, 20.0f, 0.25f)) any = true;
-    if (SmoothToward(rulesScrollY_, std::clamp(targetRulesScrollY_, 0.0f, maxRulesScrollY_), dt, 20.0f, 0.25f)) any = true;
-    if (SmoothToward(regionsScrollY_, std::clamp(targetRegionsScrollY_, 0.0f, maxRegionsScrollY_), dt, 20.0f, 0.25f)) any = true;
+    if (SmoothToward(scrollOffsetY_, std::clamp(targetScrollY_, 0.0f, maxScrollY_), dt, 20.0f, 0.2f)) any = true;
+    if (SmoothToward(rulesScrollY_, std::clamp(targetRulesScrollY_, 0.0f, maxRulesScrollY_), dt, 20.0f, 0.2f)) any = true;
+    if (SmoothToward(regionsScrollY_, std::clamp(targetRegionsScrollY_, 0.0f, maxRegionsScrollY_), dt, 20.0f, 0.2f)) any = true;
 
     for (auto it = hoverAnims_.begin(); it != hoverAnims_.end();) {
-        if (SmoothToward(it->second.val, it->second.target, dt, 18.0f, 0.005f)) {
+        if (SmoothToward(it->second.val, it->second.target, dt, 18.0f, 0.004f)) {
             any = true;
         }
-        if (it->second.target <= 0.0f && it->second.val <= 0.005f) {
+        if (it->second.target <= 0.0f && it->second.val <= 0.004f) {
             it = hoverAnims_.erase(it);
         } else {
             ++it;
@@ -358,11 +374,25 @@ void MainWindow::StepUiAnimations() {
         }
     }
 
-    if (!any) {
-        if (hwnd_) ::KillTimer(hwnd_, kTimerUiAnim);
+    if (tourActive_) {
+        any = true;
+        tourPulseRad_ += dt * 7.0f;
+        if (tourPulseRad_ >= 6.2831853f) tourPulseRad_ -= 6.2831853f;
+        tourDashOffset_ += dt * 17.5f;
+        if (tourDashOffset_ >= 9.0f) tourDashOffset_ -= 9.0f;
+        pendingTourDt_ = dt;
+        for (int i = 0; i < 3; ++i) {
+            SmoothToward(tourBtnHover_[i], (hoverTourBtn_ == (i + 1)) ? 1.0f : 0.0f, dt, 20.0f, 0.004f);
+        }
+    }
+
+    // Paint directly on this VSync frame (avoids WM_PAINT starvation under high-Hz mice)
+    animRequestedDuringPaint_ = false;
+    Paint();
+    ::ValidateRect(hwnd_, nullptr);
+
+    if (!any && !animRequestedDuringPaint_) {
         uiAnimRunning_ = false;
-    } else if (hwnd_) {
-        ::InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
 
@@ -370,6 +400,9 @@ void MainWindow::SetActiveTab(StudioTab tab) {
     if (activeTab_ != tab) {
         animTabAlpha_ = 0.28f;
         animTabSlideDip_ = 8.0f;
+        hoverAnims_.clear();
+        hoverItemIdx_ = -1;
+        hoveredAnimKey_ = 0;
         EnsureUiAnimRunning();
     }
     activeTab_ = tab;
@@ -431,13 +464,16 @@ void MainWindow::ToggleFloatingPill() {
 void MainWindow::StartSpotlightTour() {
     tourActive_ = true;
     tourStep_ = 0;
-    tourAnimPhase_ = 0.0f;
+    tourPulseRad_ = 0.0f;
+    tourDashOffset_ = 0.0f;
+    pendingTourDt_ = 0.0f;
     tourPosInit_ = false;
+    hoverTourBtn_ = 0;
+    for (float& h : tourBtnHover_) h = 0.0f;
     if (activeTab_ != StudioTab::LiveShields) {
         SetActiveTab(StudioTab::LiveShields);
     }
     if (hwnd_) {
-        ::SetTimer(hwnd_, kTimerTourAnim, 20, nullptr);
         ::InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -574,10 +610,9 @@ void MainWindow::RenderScene(ID2D1RenderTarget* rt, float fw, float fh, float s)
     rcToastClose_ = {};
     if (!statusNotice_.empty()) {
         D2D1_RECT_F toast = D2D1::RectF(content.left, content.top, content.right, content.top + 32.0f * s);
-        DrawGlassCard(rt, toast, 8.0f * s, 0xFF132620, palette::kSuccessGreen, 1.0f);
+        DrawGlassCard(rt, engine_, toast, 8.0f * s, 0xFF132620, palette::kSuccessGreen, 1.0f);
         auto fmt = engine_.CreateTextFormat(11.5f * s, DWRITE_FONT_WEIGHT_MEDIUM);
-        ComPtr<ID2D1SolidColorBrush> br;
-        rt->CreateSolidColorBrush(ArgbToD2D(0xFFD1FAE5), br.Put());
+        auto br = engine_.GetSolidBrush(rt, 0xFFD1FAE5);
         if (fmt && br) {
             rt->DrawTextW(statusNotice_.c_str(), static_cast<UINT32>(statusNotice_.size()), fmt.Get(),
                           D2D1::RectF(toast.left + 12.0f * s, toast.top, toast.right - 38.0f * s, toast.bottom), br.Get());
@@ -624,11 +659,10 @@ void MainWindow::RenderTopBar(ID2D1RenderTarget* rt, float fw, float s) {
     Lang lang = CurrentLang();
 
     // Subtle glass header surface + divider
-    ComPtr<ID2D1SolidColorBrush> barBg, divBr, txtBr, subBr;
-    rt->CreateSolidColorBrush(ArgbToD2D(0xCC0D121D), barBg.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kBorderSubtle), divBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), txtBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), subBr.Put());
+    auto barBg = engine_.GetSolidBrush(rt, 0xCC0D121D);
+    auto divBr = engine_.GetSolidBrush(rt, palette::kBorderSubtle);
+    auto txtBr = engine_.GetSolidBrush(rt, palette::kTextPrimary);
+    auto subBr = engine_.GetSolidBrush(rt, palette::kTextSecondary);
     if (barBg) rt->FillRectangle(D2D1::RectF(0, 0, fw, topH), barBg.Get());
     if (divBr) rt->DrawLine(D2D1::Point2F(0, topH), D2D1::Point2F(fw, topH), divBr.Get(), 1.0f);
 
@@ -672,7 +706,7 @@ void MainWindow::RenderTopBar(ID2D1RenderTarget* rt, float fw, float s) {
 
     // Brand emblem + wordmark + active profile pill (responsive against right controls!)
     float embSz = 26.0f * s;
-    DrawVeilEmblem(rt, D2D1::RectF(16.0f * s, (topH - embSz) * 0.5f, 16.0f * s + embSz, (topH + embSz) * 0.5f), s * 0.9f);
+    DrawVeilEmblem(rt, engine_, D2D1::RectF(16.0f * s, (topH - embSz) * 0.5f, 16.0f * s + embSz, (topH + embSz) * 0.5f), s * 0.9f);
 
     float leftMax = rcLangAuto.left - 14.0f * s;
     auto brandFmt = engine_.CreateTextFormat(16.0f * s, DWRITE_FONT_WEIGHT_BOLD);
@@ -690,10 +724,9 @@ void MainWindow::RenderTopBar(ID2D1RenderTarget* rt, float fw, float s) {
     if (leftMax > 320.0f * s) {
         std::wstring profLabel = Utf8ToWide(config_.ActiveProfile().name);
         D2D1_RECT_F profChip = D2D1::RectF(264.0f * s, 14.0f * s, std::min(372.0f * s, leftMax), 40.0f * s);
-        DrawGlassCard(rt, profChip, 13.0f * s, 0xFF151E30, 0x555EA8FF, 1.0f);
+        DrawGlassCard(rt, engine_, profChip, 13.0f * s, 0xFF151E30, 0x555EA8FF, 1.0f);
         auto chipFmt = engine_.CreateTextFormat(11.0f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
-        ComPtr<ID2D1SolidColorBrush> accentBr;
-        rt->CreateSolidColorBrush(ArgbToD2D(palette::kAccentBlue), accentBr.Put());
+        auto accentBr = engine_.GetSolidBrush(rt, palette::kAccentBlue);
         if (chipFmt && accentBr) {
             rt->DrawTextW(profLabel.c_str(), static_cast<UINT32>(profLabel.size()), chipFmt.Get(), profChip, accentBr.Get());
         }
@@ -709,9 +742,8 @@ void MainWindow::RenderSidebar(ID2D1RenderTarget* rt, float fh, float s) {
     float sideW = 216.0f * s;
     Lang lang = CurrentLang();
 
-    ComPtr<ID2D1SolidColorBrush> bgBr, divBr;
-    rt->CreateSolidColorBrush(ArgbToD2D(0xFF0C101A), bgBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kBorderSubtle), divBr.Put());
+    auto bgBr = engine_.GetSolidBrush(rt, 0xFF0C101A);
+    auto divBr = engine_.GetSolidBrush(rt, palette::kBorderSubtle);
     if (bgBr) rt->FillRectangle(D2D1::RectF(0, topH, sideW, fh), bgBr.Get());
     if (divBr) rt->DrawLine(D2D1::Point2F(sideW, topH), D2D1::Point2F(sideW, fh), divBr.Get(), 1.0f);
 
@@ -732,9 +764,8 @@ void MainWindow::RenderSidebar(ID2D1RenderTarget* rt, float fh, float s) {
     {
         float slideY = y + std::clamp(animTabSlot_, 0.0f, 3.0f) * stride;
         D2D1_RECT_F activePill = D2D1::RectF(pad, slideY, sideW - pad, slideY + itemH);
-        DrawGlassCard(rt, activePill, 9.0f * s, 0xFF172236, 0x665EA8FF, 1.0f);
-        ComPtr<ID2D1SolidColorBrush> bar;
-        rt->CreateSolidColorBrush(ArgbToD2D(palette::kAccentBlue), bar.Put());
+        DrawGlassCard(rt, engine_, activePill, 9.0f * s, 0xFF172236, 0x665EA8FF, 1.0f);
+        auto bar = engine_.GetSolidBrush(rt, palette::kAccentBlue);
         if (bar) {
             rt->FillRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(activePill.left + 3.0f * s, activePill.top + 8.0f * s,
@@ -755,13 +786,12 @@ void MainWindow::RenderSidebar(ID2D1RenderTarget* rt, float fh, float s) {
         if (!active && hb > 0.005f) {
             uint32_t hFill = LerpArgb(0x00121928, 0xFF121928, hb);
             uint32_t hRim = LerpArgb(0x00FFFFFF, palette::kBorderSubtle, hb);
-            DrawGlassCard(rt, rc, 9.0f * s, hFill, hRim, 1.0f);
+            DrawGlassCard(rt, engine_, rc, 9.0f * s, hFill, hRim, 1.0f);
         }
 
         auto fmt = engine_.CreateTextFormat(12.5f * s, active ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_MEDIUM);
-        ComPtr<ID2D1SolidColorBrush> txtBr;
         uint32_t tCol = active ? palette::kTextPrimary : LerpArgb(palette::kTextSecondary, palette::kTextPrimary, hb * 0.65f);
-        rt->CreateSolidColorBrush(ArgbToD2D(tCol), txtBr.Put());
+        auto txtBr = engine_.GetSolidBrush(rt, tCol);
         std::wstring lbl = std::wstring(tabGlyphs[i]) + L"  " + Tr(lang, tabLabels[i]);
         if (fmt && txtBr) {
             rt->DrawTextW(lbl.c_str(), static_cast<UINT32>(lbl.size()), fmt.Get(),
@@ -776,17 +806,16 @@ void MainWindow::RenderSidebar(ID2D1RenderTarget* rt, float fh, float s) {
 
     // Bottom Live Telemetry Status Card
     D2D1_RECT_F footer = D2D1::RectF(pad, fh - 98.0f * s, sideW - pad, fh - 14.0f * s);
-    DrawGlassCard(rt, footer, 10.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, engine_, footer, 10.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
 
     int count = overlays_.TotalActiveCount();
     std::wstring cntLine = std::to_wstring(count) + L" " + Tr(lang, StrId::StatusProtected);
 
     auto fTitle = engine_.CreateTextFormat(12.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     auto fSub = engine_.CreateTextFormat(10.5f * s, DWRITE_FONT_WEIGHT_MEDIUM);
-    ComPtr<ID2D1SolidColorBrush> dotBr, tBr, sBr;
-    rt->CreateSolidColorBrush(ArgbToD2D(overlays_.IsPanicActive() ? palette::kDangerRose : (count > 0 ? palette::kSuccessGreen : palette::kAccentBlue)), dotBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), tBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(config_.excludeFromCapture ? palette::kSuccessGreen : palette::kWarningAmber), sBr.Put());
+    auto dotBr = engine_.GetSolidBrush(rt, overlays_.IsPanicActive() ? palette::kDangerRose : (count > 0 ? palette::kSuccessGreen : palette::kAccentBlue));
+    auto tBr = engine_.GetSolidBrush(rt, palette::kTextPrimary);
+    auto sBr = engine_.GetSolidBrush(rt, config_.excludeFromCapture ? palette::kSuccessGreen : palette::kWarningAmber);
 
     if (dotBr) {
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(footer.left + 16.0f * s, footer.top + 24.0f * s), 4.5f * s, 4.5f * s), dotBr.Get());
@@ -810,13 +839,12 @@ void MainWindow::RenderTabLiveShields(ID2D1RenderTarget* rt, D2D1_RECT_F area, f
     auto secFmt = engine_.CreateTextFormat(13.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     auto rowTitleFmt = engine_.CreateTextFormat(12.2f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     auto rowSubFmt = engine_.CreateTextFormat(10.8f * s, DWRITE_FONT_WEIGHT_REGULAR);
-    ComPtr<ID2D1SolidColorBrush> txtBr, subBr;
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), txtBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), subBr.Put());
+    auto txtBr = engine_.GetSolidBrush(rt, palette::kTextPrimary);
+    auto subBr = engine_.GetSolidBrush(rt, palette::kTextSecondary);
 
     // 1. Quick Privacy Actions Bar
     D2D1_RECT_F qaCard = D2D1::RectF(area.left, y, area.right, y + 76.0f * s);
-    DrawGlassCard(rt, qaCard, 12.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, engine_, qaCard, 12.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
     // Focus tour highlight neatly on the Pick/Region/Panic action cluster
     tourTargetRects_[1] = D2D1::RectF(qaCard.left + 12.0f * s, qaCard.top + 30.0f * s,
                                       qaCard.left + 12.0f * s + (w - 24.0f * s) * 0.74f, qaCard.bottom - 6.0f * s);
@@ -856,7 +884,7 @@ void MainWindow::RenderTabLiveShields(ID2D1RenderTarget* rt, D2D1_RECT_F area, f
     float winH = remainH - regionsH - 12.0f * s;
 
     D2D1_RECT_F winCard = D2D1::RectF(area.left, y, area.right, y + winH);
-    DrawGlassCard(rt, winCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, engine_, winCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
 
     std::wstring owTitle = Tr(lang, StrId::OpenWindowsTitle);
     if (secFmt && txtBr) {
@@ -880,7 +908,7 @@ void MainWindow::RenderTabLiveShields(ID2D1RenderTarget* rt, D2D1_RECT_F area, f
     scrollOffsetY_ = std::clamp(scrollOffsetY_, 0.0f, maxScrollY_);
 
     {
-        ScopedRoundedClip clip(engine_.D2DFactory(), rt, D2D1::RoundedRect(listClip, 6.0f * s, 6.0f * s));
+        ScopedAxisClip clip(rt, listClip);
         if (openWindows_.empty()) {
             std::wstring empty = Tr(lang, StrId::NoOpenWindows);
             if (rowSubFmt && subBr) {
@@ -896,7 +924,7 @@ void MainWindow::RenderTabLiveShields(ID2D1RenderTarget* rt, D2D1_RECT_F area, f
                 if (rr.bottom < listClip.top || rr.top > listClip.bottom) continue;
 
                 bool shielded = overlays_.IsWindowShielded(win.hwnd);
-                DrawGlassCard(rt, rr, 8.0f * s, shielded ? 0xFF162235 : palette::kBgCard,
+                DrawGlassCard(rt, engine_, rr, 8.0f * s, shielded ? 0xFF162235 : palette::kBgCard,
                               shielded ? 0x665EA8FF : palette::kBorderSubtle, 1.0f);
 
                 if (rowTitleFmt && txtBr) {
@@ -923,7 +951,7 @@ void MainWindow::RenderTabLiveShields(ID2D1RenderTarget* rt, D2D1_RECT_F area, f
 
     // 3. Active Region Veils Card
     D2D1_RECT_F regCard = D2D1::RectF(area.left, winCard.bottom + 12.0f * s, area.right, area.bottom);
-    DrawGlassCard(rt, regCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, engine_, regCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
 
     std::wstring regTitle = Tr(lang, StrId::ActiveRegionsTitle);
     if (secFmt && txtBr) {
@@ -939,7 +967,7 @@ void MainWindow::RenderTabLiveShields(ID2D1RenderTarget* rt, D2D1_RECT_F area, f
     regionsScrollY_ = std::clamp(regionsScrollY_, 0.0f, maxRegionsScrollY_);
 
     {
-        ScopedRoundedClip regClipGuard(engine_.D2DFactory(), rt, D2D1::RoundedRect(regClip, 6.0f * s, 6.0f * s));
+        ScopedAxisClip regClipGuard(rt, regClip);
         if (regions.empty()) {
             std::wstring empty = Tr(lang, StrId::NoActiveRegions);
             if (rowSubFmt && subBr) {
@@ -953,7 +981,7 @@ void MainWindow::RenderTabLiveShields(ID2D1RenderTarget* rt, D2D1_RECT_F area, f
                 D2D1_RECT_F rr = D2D1::RectF(regClip.left, ry, regClip.right, ry + 36.0f * s);
                 ry += 42.0f * s;
                 if (rr.bottom < regClip.top || rr.top > regClip.bottom) continue;
-                DrawGlassCard(rt, rr, 8.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+                DrawGlassCard(rt, engine_, rr, 8.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
 
                 int rw = static_cast<int>(reg.bounds.right - reg.bounds.left);
                 int rh = static_cast<int>(reg.bounds.bottom - reg.bounds.top);
@@ -991,13 +1019,12 @@ void MainWindow::RenderTabRulesProfiles(ID2D1RenderTarget* rt, D2D1_RECT_F area,
     auto secFmt = engine_.CreateTextFormat(13.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     auto rowTitleFmt = engine_.CreateTextFormat(12.2f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     auto rowSubFmt = engine_.CreateTextFormat(10.8f * s, DWRITE_FONT_WEIGHT_REGULAR);
-    ComPtr<ID2D1SolidColorBrush> txtBr, subBr;
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), txtBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), subBr.Put());
+    auto txtBr = engine_.GetSolidBrush(rt, palette::kTextPrimary);
+    auto subBr = engine_.GetSolidBrush(rt, palette::kTextSecondary);
 
     // 1. Profiles Bar (Kodlama / Toplantı / OBS)
     D2D1_RECT_F profCard = D2D1::RectF(area.left, y, area.right, y + 96.0f * s);
-    DrawGlassCard(rt, profCard, 12.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, engine_, profCard, 12.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
 
     std::wstring pTitle = Tr(lang, StrId::ProfilesTitle);
     if (secFmt && txtBr) {
@@ -1021,7 +1048,7 @@ void MainWindow::RenderTabRulesProfiles(ID2D1RenderTarget* rt, D2D1_RECT_F area,
         float hb = TrackHoverAnim(pKey, hoverItemIdx_ == cIdx || hoveredAnimKey_ == pKey);
         uint32_t pFill = active ? 0xFF182640 : LerpArgb(palette::kBgElevated, palette::kBgCardHover, hb);
         uint32_t pRim = active ? p.style.accentColor : LerpArgb(palette::kBorderSubtle, palette::kBorderStrong, hb);
-        DrawGlassCard(rt, pr, 9.0f * s, pFill, pRim, active ? 1.5f : 1.0f);
+        DrawGlassCard(rt, engine_, pr, 9.0f * s, pFill, pRim, active ? 1.5f : 1.0f);
 
         std::wstring pName = Utf8ToWide(p.name);
         if (rowTitleFmt && txtBr) {
@@ -1041,7 +1068,7 @@ void MainWindow::RenderTabRulesProfiles(ID2D1RenderTarget* rt, D2D1_RECT_F area,
 
     // 2. Automatic Shield Rules Card
     D2D1_RECT_F rulesCard = D2D1::RectF(area.left, y, area.right, area.bottom);
-    DrawGlassCard(rt, rulesCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, engine_, rulesCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
 
     std::wstring rTitle = Tr(lang, StrId::AutoRulesTitle);
     if (secFmt && txtBr) {
@@ -1066,7 +1093,7 @@ void MainWindow::RenderTabRulesProfiles(ID2D1RenderTarget* rt, D2D1_RECT_F area,
         int idx = static_cast<int>(clickItems_.size());
         clickItems_.push_back({rcAutoTog, kActToggleAutoApply, -1, {}, nullptr, key});
         float animPos = TrackToggleAnim(key, config_.autoApplyRules);
-        DrawToggleSwitch(rt, rcAutoTog, config_.autoApplyRules, hoverItemIdx_ == idx, palette::kSuccessGreen, animPos);
+        DrawToggleSwitch(rt, engine_, rcAutoTog, config_.autoApplyRules, hoverItemIdx_ == idx, palette::kSuccessGreen, animPos);
     }
     std::wstring autoLbl = Tr(lang, StrId::AutoApplyToggle);
     auto rightSub = engine_.CreateTextFormat(11.0f * s, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING);
@@ -1083,7 +1110,7 @@ void MainWindow::RenderTabRulesProfiles(ID2D1RenderTarget* rt, D2D1_RECT_F area,
     rulesScrollY_ = std::clamp(rulesScrollY_, 0.0f, maxRulesScrollY_);
 
     {
-        ScopedRoundedClip ruleClipGuard(engine_.D2DFactory(), rt, D2D1::RoundedRect(ruleClip, 6.0f * s, 6.0f * s));
+        ScopedAxisClip ruleClipGuard(rt, ruleClip);
         if (rules.empty()) {
             std::wstring empty = Tr(lang, StrId::NoRulesYet);
             if (rowSubFmt && subBr) {
@@ -1097,14 +1124,14 @@ void MainWindow::RenderTabRulesProfiles(ID2D1RenderTarget* rt, D2D1_RECT_F area,
                 D2D1_RECT_F rr = D2D1::RectF(ruleClip.left, ry, ruleClip.right, ry + 48.0f * s);
                 ry += 54.0f * s;
                 if (rr.bottom < ruleClip.top || rr.top > ruleClip.bottom) continue;
-                DrawGlassCard(rt, rr, 9.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+                DrawGlassCard(rt, engine_, rr, 9.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
 
                 D2D1_RECT_F togRc = D2D1::RectF(rr.left + 12.0f * s, rr.top + 13.0f * s, rr.left + 52.0f * s, rr.top + 35.0f * s);
                 uint64_t tKey = MakeItemKey(kActToggleRuleEnabled, static_cast<int>(i), r.id);
                 int tIdx = static_cast<int>(clickItems_.size());
                 clickItems_.push_back({togRc, kActToggleRuleEnabled, static_cast<int>(i), r.id, nullptr, tKey});
                 float animPos = TrackToggleAnim(tKey, r.enabled);
-                DrawToggleSwitch(rt, togRc, r.enabled, hoverItemIdx_ == tIdx, palette::kAccentBlue, animPos);
+                DrawToggleSwitch(rt, engine_, togRc, r.enabled, hoverItemIdx_ == tIdx, palette::kAccentBlue, animPos);
 
                 std::wstring rn = Utf8ToWide(r.name);
                 if (rowTitleFmt && txtBr) {
@@ -1152,14 +1179,13 @@ void MainWindow::RenderTabAppearance(ID2D1RenderTarget* rt, D2D1_RECT_F area, fl
     auto secFmt = engine_.CreateTextFormat(13.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     auto lblFmt = engine_.CreateTextFormat(11.8f * s, DWRITE_FONT_WEIGHT_MEDIUM);
     auto valFmt = engine_.CreateTextFormat(11.8f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-    ComPtr<ID2D1SolidColorBrush> txtBr, subBr;
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), txtBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), subBr.Put());
+    auto txtBr = engine_.GetSolidBrush(rt, palette::kTextPrimary);
+    auto subBr = engine_.GetSolidBrush(rt, palette::kTextSecondary);
 
     // Top row: 4 Visual Style Thumbnail Cards
     float topH = 122.0f * s;
     D2D1_RECT_F stylesCard = D2D1::RectF(area.left, area.top, area.right, area.top + topH);
-    DrawGlassCard(rt, stylesCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, engine_, stylesCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
 
     std::wstring stTitle = Tr(lang, StrId::StylesTitle);
     if (secFmt && txtBr) {
@@ -1189,7 +1215,7 @@ void MainWindow::RenderTabAppearance(ID2D1RenderTarget* rt, D2D1_RECT_F area, fl
         D2D1_RECT_F previewBox = D2D1::RectF(tr.left + 6.0f * s, tr.top + 6.0f * s, tr.right - 6.0f * s, tr.bottom - 26.0f * s);
         uint32_t cardFill = selected ? 0xFF192740 : LerpArgb(palette::kBgCard, palette::kBgCardHover, hb);
         uint32_t cardRim = selected ? palette::kAccentBlue : LerpArgb(palette::kBorderSubtle, palette::kBorderStrong, hb);
-        DrawGlassCard(rt, tr, 10.0f * s, cardFill, cardRim, selected ? 1.8f : 1.0f);
+        DrawGlassCard(rt, engine_, tr, 10.0f * s, cardFill, cardRim, selected ? 1.8f : 1.0f);
         DrawVeilSurface(rt, engine_, previewBox, thumbStyle, L"", s * 0.8f, 1.0f, false, L"", false);
 
         auto tFmt = engine_.CreateTextFormat(10.8f * s, selected ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_MEDIUM,
@@ -1207,8 +1233,8 @@ void MainWindow::RenderTabAppearance(ID2D1RenderTarget* rt, D2D1_RECT_F area, fl
     D2D1_RECT_F ctrlCard = D2D1::RectF(area.left, splitY, area.left + leftW, area.bottom);
     D2D1_RECT_F prevCard = D2D1::RectF(ctrlCard.right + 14.0f * s, splitY, area.right, area.bottom);
 
-    DrawGlassCard(rt, ctrlCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
-    DrawGlassCard(rt, prevCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, engine_, ctrlCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, engine_, prevCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
 
     // Controls inside left card
     float pad = 16.0f * s;
@@ -1225,7 +1251,7 @@ void MainWindow::RenderTabAppearance(ID2D1RenderTarget* rt, D2D1_RECT_F area, fl
         cy += 22.0f * s;
         rcOpacitySlider_ = D2D1::RectF(ctrlCard.left + pad, cy, ctrlCard.right - pad, cy + 22.0f * s);
         float norm = (st.opacity - 0.15f) / 0.85f;
-        DrawSliderBar(rt, rcOpacitySlider_, norm, activeSliderDrag_ == 1, st.accentColor);
+        DrawSliderBar(rt, engine_, rcOpacitySlider_, norm, activeSliderDrag_ == 1, st.accentColor);
         cy += 34.0f * s;
     }
 
@@ -1238,7 +1264,7 @@ void MainWindow::RenderTabAppearance(ID2D1RenderTarget* rt, D2D1_RECT_F area, fl
         if (valFmt && txtBr) rt->DrawTextW(buf, static_cast<UINT32>(std::wcslen(buf)), valFmt.Get(), D2D1::RectF(ctrlCard.right - pad - 64.0f * s, cy, ctrlCard.right - pad, cy + 20.0f * s), txtBr.Get());
         cy += 22.0f * s;
         rcRadiusSlider_ = D2D1::RectF(ctrlCard.left + pad, cy, ctrlCard.right - pad, cy + 22.0f * s);
-        DrawSliderBar(rt, rcRadiusSlider_, st.cornerRadius / 32.0f, activeSliderDrag_ == 2, st.accentColor);
+        DrawSliderBar(rt, engine_, rcRadiusSlider_, st.cornerRadius / 32.0f, activeSliderDrag_ == 2, st.accentColor);
         cy += 36.0f * s;
     }
 
@@ -1250,7 +1276,7 @@ void MainWindow::RenderTabAppearance(ID2D1RenderTarget* rt, D2D1_RECT_F area, fl
                           D2D1::RectF(ctrlCard.left + pad, cy, ctrlCard.right - pad - 150.0f * s, cy + 30.0f * s), txtBr.Get());
         }
         D2D1_RECT_F sw = D2D1::RectF(ctrlCard.right - pad - 144.0f * s, cy + 3.0f * s, ctrlCard.right - pad - 102.0f * s, cy + 27.0f * s);
-        DrawGlassCard(rt, sw, 6.0f * s, color, palette::kBorderStrong, 1.2f);
+        DrawGlassCard(rt, engine_, sw, 6.0f * s, color, palette::kBorderStrong, 1.2f);
         D2D1_RECT_F btn = D2D1::RectF(ctrlCard.right - pad - 94.0f * s, cy, ctrlCard.right - pad, cy + 30.0f * s);
         uint64_t key = MakeItemKey(action, -1);
         int idx = static_cast<int>(clickItems_.size());
@@ -1288,7 +1314,7 @@ void MainWindow::RenderTabAppearance(ID2D1RenderTarget* rt, D2D1_RECT_F area, fl
         int idx = static_cast<int>(clickItems_.size());
         clickItems_.push_back({tog, kActToggleShowBadge, -1, {}, nullptr, key});
         float animPos = TrackToggleAnim(key, st.showBadge);
-        DrawToggleSwitch(rt, tog, st.showBadge, hoverItemIdx_ == idx, st.accentColor, animPos);
+        DrawToggleSwitch(rt, engine_, tog, st.showBadge, hoverItemIdx_ == idx, st.accentColor, animPos);
     }
 
     // Right card: Interactive Live Preview over mock sensitive content (so opacity & frosting are clearly visible!)
@@ -1299,15 +1325,14 @@ void MainWindow::RenderTabAppearance(ID2D1RenderTarget* rt, D2D1_RECT_F area, fl
     }
 
     D2D1_RECT_F stage = D2D1::RectF(prevCard.left + 16.0f * s, prevCard.top + 42.0f * s, prevCard.right - 16.0f * s, prevCard.bottom - 16.0f * s);
-    DrawGlassCard(rt, stage, 10.0f * s, 0xFF0E1525, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, engine_, stage, 10.0f * s, 0xFF0E1525, palette::kBorderSubtle, 1.0f);
 
     // Simulated sensitive code lines underneath the veil preview so opacity slider visibly reveals/hides them!
     {
-        ScopedRoundedClip clip(engine_.D2DFactory(), rt, D2D1::RoundedRect(stage, 10.0f * s, 10.0f * s));
+        ScopedAxisClip clip(rt, stage);
         auto mono = engine_.CreateTextFormat(11.0f * s, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-        ComPtr<ID2D1SolidColorBrush> codeBr, keyBr;
-        rt->CreateSolidColorBrush(ArgbToD2D(0xFF475569), codeBr.Put());
-        rt->CreateSolidColorBrush(ArgbToD2D(0xFF38BDF8), keyBr.Put());
+        auto codeBr = engine_.GetSolidBrush(rt, 0xFF475569);
+        auto keyBr = engine_.GetSolidBrush(rt, 0xFF38BDF8);
         const wchar_t* lines[7] = {
             L"API_SECRET_KEY=sk_live_9f83a7c1e2b4d608",
             L"DATABASE_URL=postgres://admin:••••@db.internal",
@@ -1341,15 +1366,14 @@ void MainWindow::RenderTabShortcuts(ID2D1RenderTarget* rt, D2D1_RECT_F area, flo
     auto secFmt = engine_.CreateTextFormat(13.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     auto lblFmt = engine_.CreateTextFormat(12.0f * s, DWRITE_FONT_WEIGHT_MEDIUM);
     auto subFmt = engine_.CreateTextFormat(10.5f * s, DWRITE_FONT_WEIGHT_REGULAR);
-    ComPtr<ID2D1SolidColorBrush> txtBr, subBr, warnBr;
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), txtBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), subBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kWarningAmber), warnBr.Put());
+    auto txtBr = engine_.GetSolidBrush(rt, palette::kTextPrimary);
+    auto subBr = engine_.GetSolidBrush(rt, palette::kTextSecondary);
+    auto warnBr = engine_.GetSolidBrush(rt, palette::kWarningAmber);
 
     // 1. 5 Global Hotkeys Card
     float hkCardH = 266.0f * s;
     D2D1_RECT_F hkCard = D2D1::RectF(area.left, y, area.right, y + hkCardH);
-    DrawGlassCard(rt, hkCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, engine_, hkCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
 
     std::wstring hkTitle = Tr(lang, StrId::HotkeysTitle);
     if (secFmt && txtBr) {
@@ -1381,7 +1405,7 @@ void MainWindow::RenderTabShortcuts(ID2D1RenderTarget* rt, D2D1_RECT_F area, flo
     float ry = hkCard.top + 44.0f * s;
     for (int i = 0; i < 5; ++i) {
         D2D1_RECT_F rr = D2D1::RectF(hkCard.left + 14.0f * s, ry, hkCard.right - 14.0f * s, ry + 38.0f * s);
-        DrawGlassCard(rt, rr, 8.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+        DrawGlassCard(rt, engine_, rr, 8.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
 
         std::wstring l = Tr(lang, rows[i].label);
         if (lblFmt && txtBr) {
@@ -1413,7 +1437,7 @@ void MainWindow::RenderTabShortcuts(ID2D1RenderTarget* rt, D2D1_RECT_F area, flo
 
     // 2. Presentation Mode & Capture Stealth Card
     D2D1_RECT_F presCard = D2D1::RectF(area.left, y, area.right, area.bottom);
-    DrawGlassCard(rt, presCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, engine_, presCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
 
     std::wstring prTitle = Tr(lang, StrId::PresentationTitle);
     if (secFmt && txtBr) {
@@ -1426,7 +1450,7 @@ void MainWindow::RenderTabShortcuts(ID2D1RenderTarget* rt, D2D1_RECT_F area, flo
         float rowH = (noteId != StrId::Count) ? 46.0f * s : 36.0f * s;
         if (py + rowH > presCard.bottom - 6.0f * s) return;
         D2D1_RECT_F rr = D2D1::RectF(presCard.left + 14.0f * s, py, presCard.right - 14.0f * s, py + rowH);
-        DrawGlassCard(rt, rr, 8.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+        DrawGlassCard(rt, engine_, rr, 8.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
 
         std::wstring l = Tr(lang, titleId);
         if (lblFmt && txtBr) {
@@ -1447,7 +1471,7 @@ void MainWindow::RenderTabShortcuts(ID2D1RenderTarget* rt, D2D1_RECT_F area, flo
         int idx = static_cast<int>(clickItems_.size());
         clickItems_.push_back({tog, action, -1, {}, nullptr, key});
         float animPos = TrackToggleAnim(key, state);
-        DrawToggleSwitch(rt, tog, state, hoverItemIdx_ == idx, acc, animPos);
+        DrawToggleSwitch(rt, engine_, tog, state, hoverItemIdx_ == idx, acc, animPos);
         py += rowH + 8.0f * s;
     };
 
@@ -1472,7 +1496,7 @@ void MainWindow::RenderSpotlightTour(ID2D1RenderTarget* rt, float fw, float fh, 
 
     float targetCx = (target.left + target.right) * 0.5f;
     float targetCy = (target.top + target.bottom) * 0.5f;
-    float pulse = 1.0f + 0.035f * std::sin(tourAnimPhase_ * 0.14f);
+    float pulse = 1.0f + 0.035f * std::sin(tourPulseRad_);
     float targetRx = std::min(fw * 0.28f, std::max(38.0f * s, (target.right - target.left) * 0.56f));
     float targetRy = std::min(fh * 0.22f, std::max(24.0f * s, (target.bottom - target.top) * 0.68f));
     targetCx = std::clamp(targetCx, targetRx + 14.0f * s, fw - targetRx - 14.0f * s);
@@ -1493,13 +1517,15 @@ void MainWindow::RenderSpotlightTour(ID2D1RenderTarget* rt, float fw, float fh, 
         animTourCardX_ = targetCardX;
         animTourCardY_ = targetCardY;
         tourPosInit_ = true;
-    } else {
-        SmoothToward(animTourCx_, targetCx, 0.02f, 14.0f, 0.2f);
-        SmoothToward(animTourCy_, targetCy, 0.02f, 14.0f, 0.2f);
-        SmoothToward(animTourRx_, targetRx, 0.02f, 14.0f, 0.2f);
-        SmoothToward(animTourRy_, targetRy, 0.02f, 14.0f, 0.2f);
-        SmoothToward(animTourCardX_, targetCardX, 0.02f, 14.0f, 0.2f);
-        SmoothToward(animTourCardY_, targetCardY, 0.02f, 14.0f, 0.2f);
+    } else if (pendingTourDt_ > 0.0f) {
+        float tdt = pendingTourDt_;
+        pendingTourDt_ = 0.0f;
+        SmoothToward(animTourCx_, targetCx, tdt, 14.0f, 0.2f);
+        SmoothToward(animTourCy_, targetCy, tdt, 14.0f, 0.2f);
+        SmoothToward(animTourRx_, targetRx, tdt, 14.0f, 0.2f);
+        SmoothToward(animTourRy_, targetRy, tdt, 14.0f, 0.2f);
+        SmoothToward(animTourCardX_, targetCardX, tdt, 14.0f, 0.2f);
+        SmoothToward(animTourCardY_, targetCardY, tdt, 14.0f, 0.2f);
     }
 
     float cx = animTourCx_;
@@ -1521,15 +1547,13 @@ void MainWindow::RenderSpotlightTour(ID2D1RenderTarget* rt, float fw, float fh, 
             fullGeom->CombineWithGeometry(ovalGeom.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get());
             sink->Close();
         }
-        ComPtr<ID2D1SolidColorBrush> scrim;
-        rt->CreateSolidColorBrush(D2D1::ColorF(0.02f, 0.04f, 0.08f, 0.72f), scrim.Put());
+        auto scrim = engine_.GetSolidBrush(rt, D2D1::ColorF(0.02f, 0.04f, 0.08f, 0.72f));
         if (scrim) rt->FillGeometry(cutoutGeom.Get(), scrim.Get());
     }
 
     // Glowing luminous oval ring
-    ComPtr<ID2D1SolidColorBrush> haloBr, ringBr;
-    rt->CreateSolidColorBrush(ArgbToD2D(0x455EA8FF), haloBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kAccentBlue), ringBr.Put());
+    auto haloBr = engine_.GetSolidBrush(rt, 0x455EA8FF);
+    auto ringBr = engine_.GetSolidBrush(rt, palette::kAccentBlue);
     if (haloBr) rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx + 4.0f * s, ry + 4.0f * s), haloBr.Get(), 6.0f * s);
     if (ringBr) rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), ringBr.Get(), 2.2f * s);
 
@@ -1564,7 +1588,7 @@ void MainWindow::RenderSpotlightTour(ID2D1RenderTarget* rt, float fw, float fh, 
         float dashes[2] = {5.0f, 4.0f};
         D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
             D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_CUSTOM, -tourAnimPhase_ * 0.35f);
+            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_CUSTOM, -tourDashOffset_);
         ComPtr<ID2D1StrokeStyle> dashStyle;
         engine_.D2DFactory()->CreateStrokeStyle(ssp, dashes, 2, dashStyle.Put());
         if (ringBr && dashStyle) {
@@ -1585,7 +1609,7 @@ void MainWindow::RenderSpotlightTour(ID2D1RenderTarget* rt, float fw, float fh, 
     }
 
     // 4. Floating Glass Tooltip Card Content
-    DrawGlassCard(rt, card, 14.0f * s, 0xF5111827, palette::kAccentBlue, 1.5f);
+    DrawGlassCard(rt, engine_, card, 14.0f * s, 0xF5111827, palette::kAccentBlue, 1.5f);
 
     const StrId titles[5] = {
         StrId::TourStep1Title, StrId::TourStep2Title, StrId::TourStep3Title,
@@ -1597,12 +1621,10 @@ void MainWindow::RenderSpotlightTour(ID2D1RenderTarget* rt, float fw, float fh, 
     };
 
     auto tFmt = engine_.CreateTextFormat(14.5f * s, DWRITE_FONT_WEIGHT_BOLD);
-    auto bFmt = engine_.CreateTextFormat(11.8f * s, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    if (bFmt) bFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-    ComPtr<ID2D1SolidColorBrush> tBr, bBr, dotOffBr;
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), tBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), bBr.Put());
-    rt->CreateSolidColorBrush(ArgbToD2D(0xFF334155), dotOffBr.Put());
+    auto bFmt = engine_.CreateTextFormat(11.8f * s, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false, true);
+    auto tBr = engine_.GetSolidBrush(rt, palette::kTextPrimary);
+    auto bBr = engine_.GetSolidBrush(rt, palette::kTextSecondary);
+    auto dotOffBr = engine_.GetSolidBrush(rt, 0xFF334155);
 
     float pad = 18.0f * s;
     std::wstring stepTitle = Tr(lang, titles[step]);
@@ -1635,12 +1657,12 @@ void MainWindow::RenderSpotlightTour(ID2D1RenderTarget* rt, float fw, float fh, 
         rcTourSkip_ = D2D1::RectF(rcTourNext_.left - 58.0f * s, by, rcTourNext_.left - 6.0f * s, by + btnH);
     }
 
-    DrawPillButton(rt, engine_, rcTourSkip_, Tr(lang, StrId::TourSkip), s, hoverTourBtn_ == 1, false, palette::kTextSecondary, false, 10.5f);
+    DrawPillButton(rt, engine_, rcTourSkip_, Tr(lang, StrId::TourSkip), s, hoverTourBtn_ == 1, false, palette::kTextSecondary, false, 10.5f, tourBtnHover_[0]);
     if (step > 0) {
-        DrawPillButton(rt, engine_, rcTourPrev_, Tr(lang, StrId::TourBack), s, hoverTourBtn_ == 2, false, palette::kAccentBlue, false, 10.5f);
+        DrawPillButton(rt, engine_, rcTourPrev_, Tr(lang, StrId::TourBack), s, hoverTourBtn_ == 2, false, palette::kAccentBlue, false, 10.5f, tourBtnHover_[1]);
     }
     DrawPillButton(rt, engine_, rcTourNext_, Tr(lang, step == 4 ? StrId::TourFinish : StrId::TourNext), s,
-                   hoverTourBtn_ == 3, true, palette::kAccentBlue, true, 10.5f);
+                   hoverTourBtn_ == 3, true, palette::kAccentBlue, true, 10.5f, tourBtnHover_[2]);
 }
 
 // ============================================================================
@@ -1649,12 +1671,10 @@ void MainWindow::RenderSpotlightTour(ID2D1RenderTarget* rt, float fw, float fh, 
 
 void MainWindow::UpdateHover(float x, float y) {
     if (tourActive_) {
-        int prev = hoverTourBtn_;
         if (PtInRectF(rcTourSkip_, x, y)) hoverTourBtn_ = 1;
         else if (tourStep_ > 0 && PtInRectF(rcTourPrev_, x, y)) hoverTourBtn_ = 2;
         else if (PtInRectF(rcTourNext_, x, y)) hoverTourBtn_ = 3;
         else hoverTourBtn_ = 0;
-        if (hoverTourBtn_ != prev) ::InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
 
@@ -1670,8 +1690,13 @@ void MainWindow::UpdateHover(float x, float y) {
         }
     }
     if (hoverItemIdx_ != prev || hoveredAnimKey_ != prevKey) {
+        for (auto& kv : hoverAnims_) {
+            kv.second.target = (kv.first == hoveredAnimKey_) ? 1.0f : 0.0f;
+        }
+        if (hoveredAnimKey_ != 0 && hoverAnims_.find(hoveredAnimKey_) == hoverAnims_.end()) {
+            hoverAnims_[hoveredAnimKey_] = {0.0f, 1.0f};
+        }
         EnsureUiAnimRunning();
-        ::InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
 
@@ -1681,14 +1706,14 @@ void MainWindow::HandleSliderDrag(float x) {
         float w = std::max(1.0f, rcOpacitySlider_.right - rcOpacitySlider_.left);
         float t = std::clamp((x - rcOpacitySlider_.left) / w, 0.0f, 1.0f);
         st.opacity = 0.15f + t * 0.85f;
-        overlays_.SetDefaultStyle(st);
-        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        sliderOverlayDirty_ = true;
+        EnsureUiAnimRunning();
     } else if (activeSliderDrag_ == 2) {
         float w = std::max(1.0f, rcRadiusSlider_.right - rcRadiusSlider_.left);
         float t = std::clamp((x - rcRadiusSlider_.left) / w, 0.0f, 1.0f);
         st.cornerRadius = std::round(t * 32.0f);
-        overlays_.SetDefaultStyle(st);
-        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        sliderOverlayDirty_ = true;
+        EnsureUiAnimRunning();
     }
 }
 
@@ -1735,21 +1760,22 @@ void MainWindow::HandleClick(float x, float y) {
         if (PtInRectF(rcTourSkip_, x, y)) {
             tourActive_ = false;
             config_.tourCompleted = true;
-            ::KillTimer(hwnd_, kTimerTourAnim);
             PersistConfig();
         } else if (tourStep_ > 0 && PtInRectF(rcTourPrev_, x, y)) {
             --tourStep_;
             activeTab_ = (tourStep_ <= 1) ? StudioTab::LiveShields : static_cast<StudioTab>(tourStep_ - 1);
+            EnsureUiAnimRunning();
         } else if (PtInRectF(rcTourNext_, x, y)) {
             if (tourStep_ >= 4) {
                 tourActive_ = false;
                 config_.tourCompleted = true;
                 activeTab_ = StudioTab::LiveShields;
-                ::KillTimer(hwnd_, kTimerTourAnim);
+                EnsureUiAnimRunning();
                 PersistConfig();
             } else {
                 ++tourStep_;
                 activeTab_ = (tourStep_ <= 1) ? StudioTab::LiveShields : static_cast<StudioTab>(tourStep_ - 1);
+                EnsureUiAnimRunning();
             }
         }
         ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2124,14 +2150,9 @@ LRESULT MainWindow::HandleMsg(UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == kTimerCaret) {
                 caretVisible_ = !caretVisible_;
                 if (customLabelBox_.focused) ::InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (wp == kTimerTourAnim && tourActive_) {
-                tourAnimPhase_ += 1.0f;
-                ::InvalidateRect(hwnd_, nullptr, FALSE);
             } else if (wp == kTimerPeekPoll) {
                 bool held = IsHotkeyHeldAsync(hotkeys_.GetSpec(HotkeyId::PeekHold));
                 overlays_.SetPeekActive(held);
-            } else if (wp == kTimerUiAnim) {
-                StepUiAnimations();
             }
             return 0;
         }
@@ -2185,14 +2206,20 @@ LRESULT MainWindow::HandleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                 hoverItemIdx_ = -1;
                 hoveredAnimKey_ = 0;
                 hoverTourBtn_ = 0;
+                for (auto& kv : hoverAnims_) {
+                    kv.second.target = 0.0f;
+                }
                 EnsureUiAnimRunning();
-                ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
 
         case WM_CAPTURECHANGED:
             if (activeSliderDrag_ != 0) {
                 activeSliderDrag_ = 0;
+                if (sliderOverlayDirty_) {
+                    overlays_.SetDefaultStyle(config_.ActiveProfile().style);
+                    sliderOverlayDirty_ = false;
+                }
                 PersistConfig();
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -2225,11 +2252,34 @@ LRESULT MainWindow::HandleMsg(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_LBUTTONDBLCLK: {
+            if (!tourActive_) {
+                float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
+                float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+                if (y <= 54.0f * CurrentScale()) {
+                    bool hitBtn = false;
+                    for (const auto& it : clickItems_) {
+                        if (PtInRectF(it.rect, x, y)) { hitBtn = true; break; }
+                    }
+                    if (!hitBtn) {
+                        ::ShowWindow(hwnd_, ::IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+                        return 0;
+                    }
+                }
+            }
+            return 0;
+        }
+
         case WM_LBUTTONUP: {
             if (activeSliderDrag_ != 0) {
                 activeSliderDrag_ = 0;
                 ::ReleaseCapture();
+                if (sliderOverlayDirty_) {
+                    overlays_.SetDefaultStyle(config_.ActiveProfile().style);
+                    sliderOverlayDirty_ = false;
+                }
                 PersistConfig();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
         }
@@ -2276,7 +2326,6 @@ LRESULT MainWindow::HandleMsg(UINT msg, WPARAM wp, LPARAM lp) {
             if (tourActive_ && wp == VK_ESCAPE) {
                 tourActive_ = false;
                 config_.tourCompleted = true;
-                ::KillTimer(hwnd_, kTimerTourAnim);
                 PersistConfig();
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
@@ -2335,10 +2384,9 @@ LRESULT MainWindow::HandleMsg(UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DESTROY:
             ::KillTimer(hwnd_, kTimerCaret);
-            ::KillTimer(hwnd_, kTimerTourAnim);
             ::KillTimer(hwnd_, kTimerPeekPoll);
-            ::KillTimer(hwnd_, kTimerUiAnim);
             uiAnimRunning_ = false;
+            sliderOverlayDirty_ = false;
             if (config_.desktopIconsHidden) {
                 SetDesktopIconsHidden(false, config_);
             }

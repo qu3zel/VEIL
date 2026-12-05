@@ -4,7 +4,7 @@
   <img src="docs/preview.png" alt="VEIL Studio Noir Glass Preview" width="900">
 </p>
 
-**VEIL**, canlı ekran paylaşımı (Discord, OBS, Zoom, Teams), yayın ve sunumlar sırasında hassas pencereleri, özel ekran bölgelerini veya tüm monitörleri anında gizleyen **sıfır dış bağımlılıklı, tek taşınabilir `.exe` (~650 KB)** Windows gizlilik perdesi aracıdır.
+**VEIL**, canlı ekran paylaşımı (Discord, OBS, Zoom, Teams), yayın ve sunumlar sırasında hassas pencereleri, özel ekran bölgelerini veya tüm monitörleri anında gizleyen **sıfır dış bağımlılıklı, tek taşınabilir `.exe` (~660 KB)** Windows gizlilik perdesi aracıdır.
 
 Saf **C++17 + Win32 + Direct2D + DirectWrite + WIC + DWM** ile geliştirilmiştir — Electron, WebView2, Qt, .NET veya harici çalışma zamanı DLL'i gerektirmez.
 
@@ -26,8 +26,8 @@ Saf **C++17 + Win32 + Direct2D + DirectWrite + WIC + DWM** ile geliştirilmişti
   - Her monitörü kendi DPI'ında kaplayan animasyonlu tam ekran **Panik Perdesi**.
 - **Sunum Modu & Masaüstü İkon Kurtarma Güvenliği:**
   - `Progman` / `WorkerW` üzerinden masaüstü ikonlarını güvenle gizler; `desktop_icons_hidden` durum bayrağı, `WM_QUERYENDSESSION` ve `SetConsoleCtrlHandler` sayesinde normal çıkışta veya beklenmedik kapanma sonrası ilk açılışta ikonları otomatik geri getirir.
-- **Noir Glass Stüdyo, Spotlight Rehber, Yüzen Hap & Sistem Tepsisi:**
-  - Çerçevesiz DWM yuvarlatılmış pencere, **OTO | TR | EN** çift dil desteği, **%80–%130** ölçek (`Ctrl + +/-/0`), Per-Monitor V2 DPI, ilk açılışta oval kesimli ve hareketli kesikli oklu (`- - ->`) **Spotlight Rehber Turu**, ekran köşesinde **Floating Pill** ve **Sistem Tepsisi** menüsü.
+- **Noir Glass Stüdyo, Monitör Hz VSync Motoru, Spotlight Rehber, Yüzen Hap & Sistem Tepsisi:**
+  - Çerçevesiz DWM yuvarlatılmış pencere, monitörün gerçek yenileme hızına (`60–360+ Hz`) `DwmFlush` VSync ile kilitlenen akıcı Direct2D animasyon motoru (boşta `%0` CPU), **OTO | TR | EN** çift dil desteği, **%80–%130** ölçek (`Ctrl + +/-/0`), Per-Monitor V2 DPI, ilk açılışta oval kesimli ve hareketli kesikli oklu (`- - ->`) **Spotlight Rehber Turu**, ekran köşesinde **Floating Pill** ve **Sistem Tepsisi** menüsü.
 
 ---
 
@@ -51,8 +51,8 @@ Saf **C++17 + Win32 + Direct2D + DirectWrite + WIC + DWM** ile geliştirilmişti
 VEIL.exe                         # Normal başlatma (tek örnek mutex)
 VEIL.exe --minimized             # Sistem tepsisinde küçültülmüş başlat
 VEIL.exe --profile=obs           # Belirli profille başlat (coding / meeting / obs)
-VEIL.exe --selftest              # 17 maddelik otomatik doğrulama paketini çalıştır
-VEIL.exe --smoke-test            # Canlı GUI + WDA_EXCLUDEFROMCAPTURE duman testi
+VEIL.exe --selftest              # 18 maddelik otomatik doğrulama paketini çalıştır
+VEIL.exe --smoke-test            # Canlı GUI, monitör Hz VSync & WDA_EXCLUDEFROMCAPTURE testi
 ```
 
 Ayar, kural ve profiller `%LOCALAPPDATA%\VEIL\config.json` dosyasında bağımlılıksız UTF-8 JSON biçiminde atomik olarak saklanır.

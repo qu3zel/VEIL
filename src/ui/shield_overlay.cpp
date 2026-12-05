@@ -12,10 +12,7 @@ constexpr const wchar_t* kClsRegion = L"VEIL_RegionVeil";
 constexpr const wchar_t* kClsPanic  = L"VEIL_PanicVeil";
 constexpr const wchar_t* kClsSnip   = L"VEIL_RegionSnip";
 constexpr const wchar_t* kClsPicker = L"VEIL_WindowPicker";
-constexpr const wchar_t* kClsAnimHost = L"VEIL_OverlayAnimHost";
 
-constexpr UINT_PTR kPanicAnimTimerId   = 901;
-constexpr UINT_PTR kOverlayAnimTimerId = 902;
 constexpr float kPanicAnimDurationSec = 0.18f;
 
 constexpr UINT kCtxToggleClickThrough = 3001;
@@ -74,7 +71,6 @@ HWND FindTargetWindowAtPoint(POINT pt) {
 
 OverlayManager::OverlayManager(D2DEngine& engine) : engine_(engine) {
     ::QueryPerformanceFrequency(&perfFreq_);
-    ::QueryPerformanceCounter(&lastOverlayTick_);
 }
 
 OverlayManager::~OverlayManager() {
@@ -86,11 +82,6 @@ void OverlayManager::Initialize(HINSTANCE hInst, Lang lang, const StyleSettings&
     lang_ = lang;
     defaultStyle_ = defaultStyle;
     RegisterOverlayClasses();
-    if (!animHostHwnd_ && hInst_) {
-        animHostHwnd_ = ::CreateWindowExW(
-            0, kClsAnimHost, L"", 0, 0, 0, 0, 0,
-            HWND_MESSAGE, nullptr, hInst_, this);
-    }
 }
 
 void OverlayManager::RegisterOverlayClasses() {
@@ -110,23 +101,18 @@ void OverlayManager::RegisterOverlayClasses() {
     reg(kClsPanic,    PanicWndProc,    IDC_ARROW);
     reg(kClsSnip,     SnipWndProc,     IDC_CROSS);
     reg(kClsPicker,   PickerWndProc,   IDC_CROSS);
-    reg(kClsAnimHost, AnimHostWndProc, IDC_ARROW);
     classesRegistered_ = true;
 }
 
 void OverlayManager::Shutdown() {
-    if (animHostHwnd_) {
-        ::KillTimer(animHostHwnd_, kOverlayAnimTimerId);
-        overlayAnimRunning_ = false;
-        if (::IsWindow(animHostHwnd_)) ::DestroyWindow(animHostHwnd_);
-        animHostHwnd_ = nullptr;
-    }
+    overlayAnimRunning_ = false;
+    panicActive_ = false;
+    panicAnimatingOut_ = false;
+    panicProgress_ = 0.0f;
     CancelRegionSnip();
     CancelWindowPicker();
-    SetPanicVeil(false);
     for (auto& pw : panicWindows_) {
         if (pw && pw->hwnd && ::IsWindow(pw->hwnd)) {
-            ::KillTimer(pw->hwnd, kPanicAnimTimerId);
             ::DestroyWindow(pw->hwnd);
         }
     }
@@ -142,7 +128,7 @@ void OverlayManager::SetLanguage(Lang lang) {
         RenderShield(*kv.second);
     }
     for (auto& rw : regions_) RenderRegion(*rw);
-    if (!panicWindows_.empty()) RenderPanicAll();
+    if (!panicWindows_.empty()) RenderPanicAll(true);
 }
 
 void OverlayManager::SetDefaultStyle(const StyleSettings& style) {
@@ -163,7 +149,7 @@ void OverlayManager::SetDefaultStyle(const StyleSettings& style) {
         }
         RenderRegion(*rw);
     }
-    if (!panicWindows_.empty()) RenderPanicAll();
+    if (!panicWindows_.empty()) RenderPanicAll(true);
 }
 
 void OverlayManager::NotifyChanged() {
@@ -175,21 +161,26 @@ BYTE OverlayManager::ComputeOverlayAlpha(float fadeAlpha) const noexcept {
     return static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(eff * 255.0f)), 10, 255));
 }
 
-void OverlayManager::EnsureOverlayAnimRunning() {
-    if (!animHostHwnd_ || !::IsWindow(animHostHwnd_) || overlayAnimRunning_) return;
-    ::QueryPerformanceCounter(&lastOverlayTick_);
-    ::SetTimer(animHostHwnd_, kOverlayAnimTimerId, 16, nullptr);
+bool OverlayManager::IsAnimating() const noexcept {
+    bool panicAnim = panicAnimatingOut_ || (panicActive_ && panicProgress_ < 0.999f);
+    return overlayAnimRunning_ || panicAnim;
+}
+
+void OverlayManager::TickFrame(float dtSec) {
+    if (panicAnimatingOut_ || (panicActive_ && panicProgress_ < 0.999f)) {
+        StepPanicAnimation();
+    }
+    if (overlayAnimRunning_) {
+        StepOverlayAnimations(dtSec);
+    }
+}
+
+void OverlayManager::EnsureOverlayAnimRunning() noexcept {
     overlayAnimRunning_ = true;
 }
 
-void OverlayManager::StepOverlayAnimations() {
-    LARGE_INTEGER now = {};
-    ::QueryPerformanceCounter(&now);
-    float dt = (perfFreq_.QuadPart > 0)
-        ? static_cast<float>(now.QuadPart - lastOverlayTick_.QuadPart) / static_cast<float>(perfFreq_.QuadPart)
-        : 0.016f;
-    lastOverlayTick_ = now;
-    dt = std::clamp(dt, 0.002f, 0.05f);
+void OverlayManager::StepOverlayAnimations(float dtSec) {
+    float dt = std::clamp(dtSec, 0.0005f, 0.05f);
 
     bool any = false;
     bool peekMoved = SmoothToward(peekMul_, targetPeekMul_, dt, 22.0f, 0.004f);
@@ -197,7 +188,7 @@ void OverlayManager::StepOverlayAnimations() {
 
     for (auto& kv : shields_) {
         auto& sw = *kv.second;
-        bool moved = SmoothToward(sw.fadeAlpha, 1.0f, dt, 20.0f, 0.005f);
+        bool moved = SmoothToward(sw.fadeAlpha, 1.0f, dt, 20.0f, 0.004f);
         if (moved || peekMoved) {
             any = true;
             if (sw.overlayHwnd && ::IsWindow(sw.overlayHwnd) && ::IsWindowVisible(sw.overlayHwnd)) {
@@ -208,7 +199,7 @@ void OverlayManager::StepOverlayAnimations() {
     }
 
     for (auto& rw : regions_) {
-        bool moved = SmoothToward(rw->fadeAlpha, 1.0f, dt, 20.0f, 0.005f);
+        bool moved = SmoothToward(rw->fadeAlpha, 1.0f, dt, 20.0f, 0.004f);
         if (moved || peekMoved) {
             any = true;
             if (rw->hwnd && ::IsWindow(rw->hwnd)) {
@@ -235,23 +226,8 @@ void OverlayManager::StepOverlayAnimations() {
     }
 
     if (!any) {
-        if (animHostHwnd_) ::KillTimer(animHostHwnd_, kOverlayAnimTimerId);
         overlayAnimRunning_ = false;
     }
-}
-
-LRESULT CALLBACK OverlayManager::AnimHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_NCCREATE) {
-        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-        return TRUE;
-    }
-    auto* mgr = reinterpret_cast<OverlayManager*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (mgr && msg == WM_TIMER && wp == kOverlayAnimTimerId) {
-        mgr->StepOverlayAnimations();
-        return 0;
-    }
-    return ::DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 // ============================================================================
@@ -778,8 +754,20 @@ LRESULT OverlayManager::HandleRegionMsg(RegionWindow& rw, UINT msg, WPARAM wp, L
                     if (rw.resizeEdge & 4) nr.top = std::min(nr.bottom - 60, nr.top + dy);
                     if (rw.resizeEdge & 8) nr.bottom = std::max(nr.top + 60, nr.bottom + dy);
                 }
+                RECT prevBounds = rw.data.bounds;
                 rw.data.bounds = ClampRectToVirtualScreen(nr, 90, 60);
-                RenderRegion(rw);
+                int prevW = static_cast<int>(prevBounds.right - prevBounds.left);
+                int prevH = static_cast<int>(prevBounds.bottom - prevBounds.top);
+                int newW = static_cast<int>(rw.data.bounds.right - rw.data.bounds.left);
+                int newH = static_cast<int>(rw.data.bounds.bottom - rw.data.bounds.top);
+                if (rw.resizeEdge == 0 && newW == prevW && newH == prevH) {
+                    if (!rw.surface.PresentOnly(rw.hwnd, rw.data.bounds.left, rw.data.bounds.top,
+                                                ComputeOverlayAlpha(rw.fadeAlpha))) {
+                        RenderRegion(rw);
+                    }
+                } else {
+                    RenderRegion(rw);
+                }
                 return 0;
             }
 
@@ -878,7 +866,8 @@ void OverlayManager::SetPanicVeil(bool active) {
         CancelWindowPicker();
         panicActive_ = true;
         panicAnimatingOut_ = false;
-        panicProgress_ = 0.05f;
+        panicStartProgress_ = std::clamp(panicProgress_, 0.05f, 1.0f);
+        panicProgress_ = panicStartProgress_;
 
         if (panicWindows_.empty()) {
             auto monitors = EnumerateMonitors();
@@ -905,14 +894,13 @@ void OverlayManager::SetPanicVeil(bool active) {
         }
         if (!panicWindows_.empty()) {
             ::SetForegroundWindow(panicWindows_.front()->hwnd);
-            ::SetTimer(panicWindows_.front()->hwnd, kPanicAnimTimerId, 16, nullptr);
-            RenderPanicAll();
+            RenderPanicAll(true);
         }
     } else {
         panicActive_ = false;
         if (panicWindows_.empty()) return;
+        panicStartProgress_ = std::clamp(panicProgress_, 0.05f, 1.0f);
         panicAnimatingOut_ = true;
-        ::SetTimer(panicWindows_.front()->hwnd, kPanicAnimTimerId, 16, nullptr);
     }
     NotifyChanged();
 }
@@ -926,30 +914,26 @@ void OverlayManager::StepPanicAnimation() {
     float t = std::clamp(elapsed / kPanicAnimDurationSec, 0.0f, 1.0f);
 
     if (panicActive_ && !panicAnimatingOut_) {
-        panicProgress_ = EaseOutCubic(t);
-        RenderPanicAll();
-        if (t >= 1.0f && !panicWindows_.empty()) {
-            ::KillTimer(panicWindows_.front()->hwnd, kPanicAnimTimerId);
-        }
+        panicProgress_ = LerpFloat(panicStartProgress_, 1.0f, EaseOutCubic(t));
+        RenderPanicAll(false);
     } else if (panicAnimatingOut_) {
-        panicProgress_ = 1.0f - EaseOutCubic(t);
+        panicProgress_ = LerpFloat(panicStartProgress_, 0.0f, EaseOutCubic(t));
         if (t >= 1.0f || panicProgress_ <= 0.01f) {
             panicAnimatingOut_ = false;
             panicProgress_ = 0.0f;
             for (auto& pw : panicWindows_) {
                 if (pw && pw->hwnd && ::IsWindow(pw->hwnd)) {
-                    ::KillTimer(pw->hwnd, kPanicAnimTimerId);
                     ::DestroyWindow(pw->hwnd);
                 }
             }
             panicWindows_.clear();
         } else {
-            RenderPanicAll();
+            RenderPanicAll(false);
         }
     }
 }
 
-void OverlayManager::RenderPanicAll() {
+void OverlayManager::RenderPanicAll(bool forceRedraw) {
     BYTE alpha = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(panicProgress_ * 255.0f)), 10, 255));
     for (auto& pw : panicWindows_) {
         if (!pw || !pw->hwnd || !::IsWindow(pw->hwnd)) continue;
@@ -957,11 +941,15 @@ void OverlayManager::RenderPanicAll() {
         int h = static_cast<int>(pw->bounds.bottom - pw->bounds.top);
         if (!pw->surface.EnsureSize(engine_, w, h)) continue;
 
+        if (!forceRedraw && pw->rendered) {
+            pw->surface.PresentOnly(pw->hwnd, pw->bounds.left, pw->bounds.top, alpha);
+            continue;
+        }
+
         float scale = static_cast<float>(pw->dpi) / 96.0f;
         if (auto* rt = pw->surface.BeginDraw()) {
             // Deep obsidian full-screen panic curtain with soft crimson-sapphire ambient aura
-            ComPtr<ID2D1SolidColorBrush> bg;
-            rt->CreateSolidColorBrush(ArgbToD2D(0xFA07090F), bg.Put());
+            auto bg = engine_.GetSolidBrush(rt, 0xFA07090F);
             if (bg) rt->FillRectangle(D2D1::RectF(0, 0, static_cast<float>(w), static_cast<float>(h)), bg.Get());
 
             float cx = static_cast<float>(w) * 0.5f;
@@ -981,16 +969,15 @@ void OverlayManager::RenderPanicAll() {
             }
 
             float emblemSz = 68.0f * scale;
-            DrawVeilEmblem(rt, D2D1::RectF(cx - emblemSz * 0.5f, cy - 86.0f * scale,
-                                           cx + emblemSz * 0.5f, cy - 86.0f * scale + emblemSz), scale * 1.4f);
+            DrawVeilEmblem(rt, engine_, D2D1::RectF(cx - emblemSz * 0.5f, cy - 86.0f * scale,
+                                                    cx + emblemSz * 0.5f, cy - 86.0f * scale + emblemSz), scale * 1.4f);
 
             auto titleFmt = engine_.CreateTextFormat(22.0f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             auto subFmt = engine_.CreateTextFormat(13.5f * scale, DWRITE_FONT_WEIGHT_REGULAR,
                                                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            ComPtr<ID2D1SolidColorBrush> titleBr, subBr;
-            rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), titleBr.Put());
-            rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), subBr.Put());
+            auto titleBr = engine_.GetSolidBrush(rt, palette::kTextPrimary);
+            auto subBr = engine_.GetSolidBrush(rt, palette::kTextSecondary);
 
             std::wstring title = Tr(lang_, StrId::PanicTitle);
             std::wstring sub = Tr(lang_, StrId::PanicSubtitle);
@@ -1005,7 +992,9 @@ void OverlayManager::RenderPanicAll() {
                               subBr.Get());
             }
 
-            pw->surface.EndDrawAndPresent(pw->hwnd, pw->bounds.left, pw->bounds.top, alpha);
+            if (pw->surface.EndDrawAndPresent(pw->hwnd, pw->bounds.left, pw->bounds.top, alpha)) {
+                pw->rendered = true;
+            }
         }
     }
 }
@@ -1017,15 +1006,9 @@ LRESULT CALLBACK OverlayManager::PanicWndProc(HWND hwnd, UINT msg, WPARAM wp, LP
         return TRUE;
     }
     auto* mgr = reinterpret_cast<OverlayManager*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (mgr) {
-        if (msg == WM_TIMER && wp == kPanicAnimTimerId) {
-            mgr->StepPanicAnimation();
-            return 0;
-        }
-        if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
-            mgr->SetPanicVeil(false);
-            return 0;
-        }
+    if (mgr && msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        mgr->SetPanicVeil(false);
+        return 0;
     }
     return ::DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -1041,6 +1024,13 @@ void OverlayManager::StartRegionSnip(RegionCreatedCallback onComplete) {
 
     onSnipComplete_ = std::move(onComplete);
     snipVirtualRect_ = GetVirtualScreenRect();
+    {
+        auto monitors = EnumerateMonitors();
+        snipPrimaryRect_ = monitors.front().bounds;
+        for (const auto& m : monitors) {
+            if (m.isPrimary) { snipPrimaryRect_ = m.bounds; break; }
+        }
+    }
     snipDragging_ = false;
     ::GetCursorPos(&snipCurr_);
     snipStart_ = snipCurr_;
@@ -1086,16 +1076,14 @@ void OverlayManager::RenderSnipOverlay() {
 
     if (auto* rt = snipSurface_.BeginDraw()) {
         // Translucent dark scrim
-        ComPtr<ID2D1SolidColorBrush> scrim;
-        rt->CreateSolidColorBrush(D2D1::ColorF(0.03f, 0.05f, 0.09f, 0.52f), scrim.Put());
+        auto scrim = engine_.GetSolidBrush(rt, D2D1::ColorF(0.03f, 0.05f, 0.09f, 0.52f));
         if (scrim) rt->FillRectangle(D2D1::RectF(0, 0, static_cast<float>(w), static_cast<float>(h)), scrim.Get());
 
         float cx = static_cast<float>(snipCurr_.x - snipVirtualRect_.left);
         float cy = static_cast<float>(snipCurr_.y - snipVirtualRect_.top);
 
         // Live crosshair lines
-        ComPtr<ID2D1SolidColorBrush> guideBr;
-        rt->CreateSolidColorBrush(ArgbToD2D(0x665EA8FF), guideBr.Put());
+        auto guideBr = engine_.GetSolidBrush(rt, 0x665EA8FF);
         if (guideBr) {
             rt->DrawLine(D2D1::Point2F(cx, 0), D2D1::Point2F(cx, static_cast<float>(h)), guideBr.Get(), 1.0f);
             rt->DrawLine(D2D1::Point2F(0, cy), D2D1::Point2F(static_cast<float>(w), cy), guideBr.Get(), 1.0f);
@@ -1106,9 +1094,8 @@ void OverlayManager::RenderSnipOverlay() {
             float sx = static_cast<float>(snipStart_.x - snipVirtualRect_.left);
             float sy = static_cast<float>(snipStart_.y - snipVirtualRect_.top);
             D2D1_RECT_F sel = D2D1::RectF(std::min(sx, cx), std::min(sy, cy), std::max(sx, cx), std::max(sy, cy));
-            ComPtr<ID2D1SolidColorBrush> fillBr, rimBr;
-            rt->CreateSolidColorBrush(ArgbToD2D(0x305EA8FF), fillBr.Put());
-            rt->CreateSolidColorBrush(ArgbToD2D(palette::kAccentBlue), rimBr.Put());
+            auto fillBr = engine_.GetSolidBrush(rt, 0x305EA8FF);
+            auto rimBr = engine_.GetSolidBrush(rt, palette::kAccentBlue);
             if (fillBr) rt->FillRectangle(sel, fillBr.Get());
             if (rimBr) rt->DrawRectangle(sel, rimBr.Get(), 2.0f * scale);
 
@@ -1118,30 +1105,24 @@ void OverlayManager::RenderSnipOverlay() {
             std::swprintf(dimBuf, 48, L"%d \u00D7 %d px", sw, sh);
             D2D1_RECT_F dimRc = D2D1::RectF(sel.left, std::max(8.0f, sel.top - 30.0f * scale),
                                             sel.left + 116.0f * scale, std::max(34.0f, sel.top - 4.0f * scale));
-            DrawGlassCard(rt, dimRc, 6.0f * scale, 0xE60B101B, palette::kAccentBlue, 1.0f);
+            DrawGlassCard(rt, engine_, dimRc, 6.0f * scale, 0xE60B101B, palette::kAccentBlue, 1.0f);
             auto fmt = engine_.CreateTextFormat(11.5f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-            ComPtr<ID2D1SolidColorBrush> txtBr;
-            rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), txtBr.Put());
+            auto txtBr = engine_.GetSolidBrush(rt, palette::kTextPrimary);
             if (fmt && txtBr) rt->DrawTextW(dimBuf, static_cast<UINT32>(std::wcslen(dimBuf)), fmt.Get(), dimRc, txtBr.Get());
         }
 
         // Floating top instruction banner on primary monitor
-        auto monitors = EnumerateMonitors();
-        RECT pri = monitors.front().bounds;
-        for (const auto& m : monitors) {
-            if (m.isPrimary) { pri = m.bounds; break; }
-        }
+        const RECT& pri = snipPrimaryRect_;
         float bW = 460.0f * scale;
         float bH = 38.0f * scale;
         float bX = static_cast<float>((pri.left + pri.right) / 2 - snipVirtualRect_.left) - bW * 0.5f;
         float bY = static_cast<float>(pri.top - snipVirtualRect_.top) + 28.0f * scale;
         D2D1_RECT_F banner = D2D1::RectF(bX, bY, bX + bW, bY + bH);
-        DrawGlassCard(rt, banner, bH * 0.5f, 0xEB0B101B, palette::kAccentBlue, 1.3f);
+        DrawGlassCard(rt, engine_, banner, bH * 0.5f, 0xEB0B101B, palette::kAccentBlue, 1.3f);
         auto bFmt = engine_.CreateTextFormat(12.5f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        ComPtr<ID2D1SolidColorBrush> bTxt;
-        rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), bTxt.Put());
+        auto bTxt = engine_.GetSolidBrush(rt, palette::kTextPrimary);
         std::wstring hint = Tr(lang_, StrId::RegionSnipHint);
         if (bFmt && bTxt) rt->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()), bFmt.Get(), banner, bTxt.Get());
 
@@ -1229,6 +1210,13 @@ void OverlayManager::StartWindowPicker(WindowPickedCallback onPicked) {
 
     onWindowPicked_ = std::move(onPicked);
     pickerVirtualRect_ = GetVirtualScreenRect();
+    {
+        auto monitors = EnumerateMonitors();
+        pickerPrimaryRect_ = monitors.front().bounds;
+        for (const auto& m : monitors) {
+            if (m.isPrimary) { pickerPrimaryRect_ = m.bounds; break; }
+        }
+    }
     pickerHoverTarget_ = nullptr;
     pickerHoverRect_ = {};
     pickerAnimInit_ = false;
@@ -1274,8 +1262,7 @@ void OverlayManager::RenderPickerOverlay() {
 
     if (auto* rt = pickerSurface_.BeginDraw()) {
         // Very light scrim so user clearly sees windows beneath
-        ComPtr<ID2D1SolidColorBrush> scrim;
-        rt->CreateSolidColorBrush(D2D1::ColorF(0.03f, 0.05f, 0.09f, 0.24f), scrim.Put());
+        auto scrim = engine_.GetSolidBrush(rt, D2D1::ColorF(0.03f, 0.05f, 0.09f, 0.24f));
         if (scrim) rt->FillRectangle(D2D1::RectF(0, 0, static_cast<float>(w), static_cast<float>(h)), scrim.Get());
 
         if (pickerHoverTarget_) {
@@ -1285,9 +1272,8 @@ void OverlayManager::RenderPickerOverlay() {
                 pickerAnimR_ - static_cast<float>(pickerVirtualRect_.left),
                 pickerAnimB_ - static_cast<float>(pickerVirtualRect_.top));
 
-            ComPtr<ID2D1SolidColorBrush> fillBr, rimBr;
-            rt->CreateSolidColorBrush(ArgbToD2D(0x285EA8FF), fillBr.Put());
-            rt->CreateSolidColorBrush(ArgbToD2D(palette::kAccentBlue), rimBr.Put());
+            auto fillBr = engine_.GetSolidBrush(rt, 0x285EA8FF);
+            auto rimBr = engine_.GetSolidBrush(rt, palette::kAccentBlue);
             D2D1_ROUNDED_RECT hrr = D2D1::RoundedRect(hr, 10.0f * scale, 10.0f * scale);
             if (fillBr) rt->FillRoundedRectangle(hrr, fillBr.Get());
             if (rimBr) rt->DrawRoundedRectangle(hrr, rimBr.Get(), 3.0f * scale);
@@ -1298,11 +1284,10 @@ void OverlayManager::RenderPickerOverlay() {
                 float px = std::clamp(hr.left + 12.0f * scale, 8.0f, static_cast<float>(w) - pw - 8.0f);
                 float py = std::clamp(hr.top + 12.0f * scale, 8.0f, static_cast<float>(h) - ph - 8.0f);
                 D2D1_RECT_F pill = D2D1::RectF(px, py, px + pw, py + ph);
-                DrawGlassCard(rt, pill, 8.0f * scale, 0xEC0B101B, palette::kAccentBlue, 1.2f);
+                DrawGlassCard(rt, engine_, pill, 8.0f * scale, 0xEC0B101B, palette::kAccentBlue, 1.2f);
                 auto fmt = engine_.CreateTextFormat(12.0f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                ComPtr<ID2D1SolidColorBrush> txt;
-                rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), txt.Put());
+                auto txt = engine_.GetSolidBrush(rt, palette::kTextPrimary);
                 if (fmt && txt) {
                     D2D1_RECT_F tr = D2D1::RectF(pill.left + 10.0f * scale, pill.top, pill.right - 10.0f * scale, pill.bottom);
                     rt->DrawTextW(pickerHoverLabel_.c_str(), static_cast<UINT32>(pickerHoverLabel_.size()), fmt.Get(), tr, txt.Get());
@@ -1311,21 +1296,16 @@ void OverlayManager::RenderPickerOverlay() {
         }
 
         // Top hint banner
-        auto monitors = EnumerateMonitors();
-        RECT pri = monitors.front().bounds;
-        for (const auto& m : monitors) {
-            if (m.isPrimary) { pri = m.bounds; break; }
-        }
+        const RECT& pri = pickerPrimaryRect_;
         float bW = 480.0f * scale;
         float bH = 38.0f * scale;
         float bX = static_cast<float>((pri.left + pri.right) / 2 - pickerVirtualRect_.left) - bW * 0.5f;
         float bY = static_cast<float>(pri.top - pickerVirtualRect_.top) + 28.0f * scale;
         D2D1_RECT_F banner = D2D1::RectF(bX, bY, bX + bW, bY + bH);
-        DrawGlassCard(rt, banner, bH * 0.5f, 0xEB0B101B, palette::kAccentViolet, 1.3f);
+        DrawGlassCard(rt, engine_, banner, bH * 0.5f, 0xEB0B101B, palette::kAccentViolet, 1.3f);
         auto bFmt = engine_.CreateTextFormat(12.5f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        ComPtr<ID2D1SolidColorBrush> bTxt;
-        rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), bTxt.Put());
+        auto bTxt = engine_.GetSolidBrush(rt, palette::kTextPrimary);
         std::wstring hint = Tr(lang_, StrId::WindowPickerHint);
         if (bFmt && bTxt) rt->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()), bFmt.Get(), banner, bTxt.Get());
 

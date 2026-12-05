@@ -8,6 +8,7 @@
 #include <wincodec.h>
 
 #include <string>
+#include <unordered_map>
 
 namespace veil {
 
@@ -51,7 +52,15 @@ public:
         DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_REGULAR,
         DWRITE_TEXT_ALIGNMENT hAlign = DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT vAlign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        bool monospace = false) const;
+        bool monospace = false,
+        bool wordWrap = false) const;
+
+    ComPtr<ID2D1SolidColorBrush> GetSolidBrush(ID2D1RenderTarget* rt, uint32_t argb) const;
+    ComPtr<ID2D1SolidColorBrush> GetSolidBrush(ID2D1RenderTarget* rt, D2D1_COLOR_F color) const;
+    void ClearRenderTargetCache(ID2D1RenderTarget* rt) noexcept;
+
+    size_t TextFormatCacheSize() const noexcept { return textFormatCache_.size(); }
+    size_t BrushCacheCount(ID2D1RenderTarget* rt) const noexcept;
 
     bool SaveBgraToPng(const std::wstring& path, int width, int height, const uint8_t* bgra) const;
 
@@ -59,6 +68,8 @@ private:
     ComPtr<ID2D1Factory> d2dFactory_;
     ComPtr<IDWriteFactory> dwriteFactory_;
     ComPtr<IWICImagingFactory> wicFactory_;
+    mutable std::unordered_map<uint64_t, ComPtr<IDWriteTextFormat>> textFormatCache_;
+    mutable std::unordered_map<ID2D1RenderTarget*, std::unordered_map<uint32_t, ComPtr<ID2D1SolidColorBrush>>> solidBrushCache_;
 };
 
 // Premultiplied ARGB DIB + ID2D1DCRenderTarget for flicker-free UpdateLayeredWindow overlays
@@ -83,6 +94,7 @@ public:
     const uint8_t* PixelData() const noexcept { return static_cast<const uint8_t*>(bits_); }
 
 private:
+    D2DEngine* ownerEngine_ = nullptr;
     UniqueDc memDc_;
     UniqueGdiObj<HBITMAP> dib_;
     HGDIOBJ oldBmp_ = nullptr;
@@ -112,9 +124,33 @@ public:
     int Height() const noexcept { return height_; }
 
 private:
+    D2DEngine* ownerEngine_ = nullptr;
     ComPtr<ID2D1HwndRenderTarget> rt_;
     int width_ = 0;
     int height_ = 0;
+};
+
+// Zero-allocation axis-aligned rectangular clip guard for fast scroll viewports
+class ScopedAxisClip {
+public:
+    ScopedAxisClip(ID2D1RenderTarget* rt, const D2D1_RECT_F& rect) noexcept : rt_(rt) {
+        if (rt_) {
+            rt_->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            pushed_ = true;
+        }
+    }
+    ~ScopedAxisClip() noexcept {
+        if (pushed_ && rt_) {
+            rt_->PopAxisAlignedClip();
+        }
+    }
+
+    ScopedAxisClip(const ScopedAxisClip&) = delete;
+    ScopedAxisClip& operator=(const ScopedAxisClip&) = delete;
+
+private:
+    ID2D1RenderTarget* rt_ = nullptr;
+    bool pushed_ = false;
 };
 
 // Scoped clipped PushLayer helper ensuring Grayscale text antialiasing (zero ClearType jump!)
@@ -154,7 +190,7 @@ struct D2DTextBox {
 };
 
 // Drawing Primitives
-void DrawVeilEmblem(ID2D1RenderTarget* rt, D2D1_RECT_F rect, float strokeScale = 1.0f);
+void DrawVeilEmblem(ID2D1RenderTarget* rt, D2DEngine& engine, D2D1_RECT_F rect, float strokeScale = 1.0f);
 
 void DrawVeilSurface(
     ID2D1RenderTarget* rt,
@@ -170,6 +206,7 @@ void DrawVeilSurface(
 
 void DrawGlassCard(
     ID2D1RenderTarget* rt,
+    D2DEngine& engine,
     D2D1_RECT_F rect,
     float radius,
     uint32_t fillArgb = palette::kBgCard,
@@ -191,6 +228,7 @@ void DrawPillButton(
 
 void DrawToggleSwitch(
     ID2D1RenderTarget* rt,
+    D2DEngine& engine,
     D2D1_RECT_F rect,
     bool on,
     bool hovered,
@@ -199,6 +237,7 @@ void DrawToggleSwitch(
 
 void DrawSliderBar(
     ID2D1RenderTarget* rt,
+    D2DEngine& engine,
     D2D1_RECT_F rect,
     float normValue,
     bool hovered,

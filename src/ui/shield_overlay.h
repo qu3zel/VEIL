@@ -92,6 +92,9 @@ public:
     void ClearAllOverlays();
     int TotalActiveCount() const noexcept;
 
+    bool IsAnimating() const noexcept;
+    void TickFrame(float dtSec);
+
 private:
     struct ShieldWindow {
         HWND targetHwnd = nullptr;
@@ -127,22 +130,22 @@ private:
         LayeredSurface surface;
         RECT bounds = {};
         UINT dpi = 96;
+        bool rendered = false;
     };
 
     void RegisterOverlayClasses();
-    void EnsureOverlayAnimRunning();
-    void StepOverlayAnimations();
+    void EnsureOverlayAnimRunning() noexcept;
+    void StepOverlayAnimations(float dtSec);
     BYTE ComputeOverlayAlpha(float fadeAlpha) const noexcept;
     void RenderShield(ShieldWindow& sw);
     void SyncShieldPlacement(ShieldWindow& sw);
     void RenderRegion(RegionWindow& rw);
-    void RenderPanicAll();
+    void RenderPanicAll(bool forceRedraw = false);
     void StepPanicAnimation();
     void RenderSnipOverlay();
     void RenderPickerOverlay();
     void NotifyChanged();
 
-    static LRESULT CALLBACK AnimHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK ShieldWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK RegionWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK PanicWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -161,9 +164,7 @@ private:
     bool peekActive_ = false;
     float peekMul_ = 1.0f;
     float targetPeekMul_ = 1.0f;
-    HWND animHostHwnd_ = nullptr;
     bool overlayAnimRunning_ = false;
-    LARGE_INTEGER lastOverlayTick_ = {};
     StateChangedCallback onStateChanged_;
 
     std::unordered_map<HWND, std::unique_ptr<ShieldWindow>> shields_;
@@ -174,6 +175,7 @@ private:
     bool panicActive_ = false;
     bool panicAnimatingOut_ = false;
     float panicProgress_ = 0.0f;
+    float panicStartProgress_ = 0.0f;
     LARGE_INTEGER panicAnimStart_ = {};
     LARGE_INTEGER perfFreq_ = {};
     std::vector<std::unique_ptr<PanicMonitorWindow>> panicWindows_;
@@ -182,6 +184,7 @@ private:
     HWND snipHwnd_ = nullptr;
     LayeredSurface snipSurface_;
     RECT snipVirtualRect_ = {};
+    RECT snipPrimaryRect_ = {};
     bool snipDragging_ = false;
     POINT snipStart_ = {};
     POINT snipCurr_ = {};
@@ -191,6 +194,7 @@ private:
     HWND pickerHwnd_ = nullptr;
     LayeredSurface pickerSurface_;
     RECT pickerVirtualRect_ = {};
+    RECT pickerPrimaryRect_ = {};
     HWND pickerHoverTarget_ = nullptr;
     RECT pickerHoverRect_ = {};
     bool pickerAnimInit_ = false;

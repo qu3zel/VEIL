@@ -130,25 +130,54 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             return 1;
         }
 
-        // Cycle all 4 Studio tabs, pump real messages, verify capture exclusion
+        // Cycle all 4 Studio tabs, drive VSync TickFrame loop, verify convergence & capture exclusion
         DWORD mainAff = 0, pillAff = 0;
         veil::GetWindowCaptureAffinity(mw.Handle(), mainAff);
         veil::GetWindowCaptureAffinity(pill.Handle(), pillAff);
+        double monHz = veil::GetMonitorRefreshRateHz(mw.Handle());
 
+        veil::FramePacer pacer;
+        LARGE_INTEGER freq = {}, t0 = {}, t1 = {};
+        ::QueryPerformanceFrequency(&freq);
+        int totalFrames = 0;
+        double totalRenderSec = 0.0;
+        double totalPacedSec = 0.0;
         for (int t = 0; t < 4; ++t) {
             mw.SetActiveTab(static_cast<veil::StudioTab>(t));
             ::UpdateWindow(mw.Handle());
             MSG msg = {};
-            DWORD start = ::GetTickCount();
-            while (::GetTickCount() - start < 75) {
+            int frames = 0;
+            LARGE_INTEGER tabStart = {};
+            ::QueryPerformanceCounter(&tabStart);
+            while (frames < 180 && (mw.IsAnimating() || pill.IsAnimating() || overlays.IsAnimating())) {
                 while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                     ::TranslateMessage(&msg);
                     ::DispatchMessageW(&msg);
                 }
-                ::Sleep(10);
+                float dt = pacer.WaitNextFrame(mw.Handle());
+                ::QueryPerformanceCounter(&t0);
+                if (mw.IsAnimating()) mw.TickFrame(dt);
+                if (pill.IsAnimating()) pill.TickFrame(dt);
+                if (overlays.IsAnimating()) overlays.TickFrame(dt);
+                ::QueryPerformanceCounter(&t1);
+                if (freq.QuadPart > 0) {
+                    totalRenderSec += static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(freq.QuadPart);
+                }
+                ++frames;
+                ++totalFrames;
             }
+            LARGE_INTEGER tabEnd = {};
+            ::QueryPerformanceCounter(&tabEnd);
+            if (freq.QuadPart > 0 && frames > 1) {
+                totalPacedSec += static_cast<double>(tabEnd.QuadPart - tabStart.QuadPart) / static_cast<double>(freq.QuadPart);
+            }
+            pacer.Reset();
         }
 
+        double avgFrameMs = (totalFrames > 0) ? (totalRenderSec * 1000.0 / totalFrames) : 0.0;
+        double measuredFps = (totalPacedSec > 0.001 && totalFrames > 0) ? (totalFrames / totalPacedSec) : 0.0;
+
+        bool animSettled = !mw.IsAnimating() && !pill.IsAnimating() && !overlays.IsAnimating();
         mw.RequestQuit();
         MSG msg = {};
         while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -156,10 +185,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             ::DispatchMessageW(&msg);
         }
 
-        bool ok = (mainAff == WDA_EXCLUDEFROMCAPTURE) && (pillAff == WDA_EXCLUDEFROMCAPTURE);
-        std::printf("[VEIL SMOKE] MainWindow affinity=0x%02lX, FloatingPill affinity=0x%02lX -> %s\n",
+        bool ok = (mainAff == WDA_EXCLUDEFROMCAPTURE) &&
+                  (pillAff == WDA_EXCLUDEFROMCAPTURE) &&
+                  (monHz >= 30.0 && monHz <= 500.0) &&
+                  animSettled;
+        std::printf("[VEIL SMOKE] MainWindow affinity=0x%02lX, FloatingPill affinity=0x%02lX, Display=%.2fHz, Paced=%.1f FPS (avg render %.2fms over %d frames), AnimSettled=%s -> %s\n",
                     static_cast<unsigned long>(mainAff),
                     static_cast<unsigned long>(pillAff),
+                    monHz,
+                    measuredFps,
+                    avgFrameMs,
+                    totalFrames,
+                    animSettled ? "YES" : "NO",
                     ok ? "PASS" : "FAIL");
         std::fflush(stdout);
         return ok ? 0 : 1;
@@ -213,10 +250,38 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
+    veil::FramePacer pacer;
     MSG msg = {};
-    while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        ::TranslateMessage(&msg);
-        ::DispatchMessageW(&msg);
+    bool running = true;
+    while (running) {
+        bool anyAnimating = mainWindow.IsAnimating() || pill.IsAnimating() || overlays.IsAnimating();
+        if (!anyAnimating) {
+            pacer.Reset();
+            BOOL gm = ::GetMessageW(&msg, nullptr, 0, 0);
+            if (gm <= 0) break;
+            ::TranslateMessage(&msg);
+            ::DispatchMessageW(&msg);
+        } else {
+            while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    running = false;
+                    break;
+                }
+                ::TranslateMessage(&msg);
+                ::DispatchMessageW(&msg);
+            }
+            if (!running) break;
+
+            anyAnimating = mainWindow.IsAnimating() || pill.IsAnimating() || overlays.IsAnimating();
+            if (anyAnimating) {
+                HWND paceHwnd = mainWindow.IsAnimating() ? mainWindow.Handle()
+                              : (pill.IsAnimating() ? pill.Handle() : nullptr);
+                float dt = pacer.WaitNextFrame(paceHwnd);
+                if (mainWindow.IsAnimating()) mainWindow.TickFrame(dt);
+                if (pill.IsAnimating()) pill.TickFrame(dt);
+                if (overlays.IsAnimating()) overlays.TickFrame(dt);
+            }
+        }
     }
 
     return static_cast<int>(msg.wParam);

@@ -44,6 +44,8 @@ bool D2DEngine::Initialize() {
 }
 
 void D2DEngine::Shutdown() {
+    solidBrushCache_.clear();
+    textFormatCache_.clear();
     wicFactory_.Reset();
     dwriteFactory_.Reset();
     d2dFactory_.Reset();
@@ -54,9 +56,25 @@ ComPtr<IDWriteTextFormat> D2DEngine::CreateTextFormat(
     DWRITE_FONT_WEIGHT weight,
     DWRITE_TEXT_ALIGNMENT hAlign,
     DWRITE_PARAGRAPH_ALIGNMENT vAlign,
-    bool monospace) const {
+    bool monospace,
+    bool wordWrap) const {
     ComPtr<IDWriteTextFormat> fmt;
     if (!dwriteFactory_) return fmt;
+
+    float clampedSz = std::clamp(sizePx, 6.0f, 256.0f);
+    uint32_t qSize = static_cast<uint32_t>(std::lround(clampedSz * 4.0f));
+    float snappedSz = static_cast<float>(qSize) * 0.25f;
+
+    uint64_t key = static_cast<uint64_t>(qSize & 0xFFFu) |
+                   (static_cast<uint64_t>(static_cast<uint32_t>(weight) & 0xFFFu) << 12) |
+                   (static_cast<uint64_t>(static_cast<uint32_t>(hAlign) & 0xFu) << 24) |
+                   (static_cast<uint64_t>(static_cast<uint32_t>(vAlign) & 0xFu) << 28) |
+                   (monospace ? (1ULL << 32) : 0ULL) |
+                   (wordWrap ? (1ULL << 33) : 0ULL);
+
+    if (auto it = textFormatCache_.find(key); it != textFormatCache_.end()) {
+        return it->second;
+    }
 
     const wchar_t* family = monospace ? L"Consolas" : L"Segoe UI";
     HRESULT hr = dwriteFactory_->CreateTextFormat(
@@ -65,20 +83,62 @@ ComPtr<IDWriteTextFormat> D2DEngine::CreateTextFormat(
         weight,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL,
-        std::max(6.0f, sizePx),
+        snappedSz,
         L"",
         fmt.Put());
     if (SUCCEEDED(hr) && fmt) {
         fmt->SetTextAlignment(hAlign);
         fmt->SetParagraphAlignment(vAlign);
-        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        DWRITE_TRIMMING trim = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-        ComPtr<IDWriteInlineObject> ellipsis;
-        if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(fmt.Get(), ellipsis.Put()))) {
-            fmt->SetTrimming(&trim, ellipsis.Get());
+        fmt->SetWordWrapping(wordWrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (!wordWrap) {
+            DWRITE_TRIMMING trim = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            ComPtr<IDWriteInlineObject> ellipsis;
+            if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(fmt.Get(), ellipsis.Put()))) {
+                fmt->SetTrimming(&trim, ellipsis.Get());
+            }
         }
+        if (textFormatCache_.size() >= 256) {
+            textFormatCache_.clear();
+        }
+        textFormatCache_.emplace(key, fmt);
     }
     return fmt;
+}
+
+ComPtr<ID2D1SolidColorBrush> D2DEngine::GetSolidBrush(ID2D1RenderTarget* rt, uint32_t argb) const {
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (!rt) return brush;
+
+    auto& map = solidBrushCache_[rt];
+    if (auto it = map.find(argb); it != map.end()) {
+        return it->second;
+    }
+
+    if (SUCCEEDED(rt->CreateSolidColorBrush(ArgbToD2D(argb), brush.Put())) && brush) {
+        if (map.size() >= 192) {
+            map.clear();
+        }
+        map.emplace(argb, brush);
+    }
+    return brush;
+}
+
+ComPtr<ID2D1SolidColorBrush> D2DEngine::GetSolidBrush(ID2D1RenderTarget* rt, D2D1_COLOR_F color) const {
+    auto toByte = [](float c) noexcept -> uint8_t {
+        return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(c * 255.0f)), 0, 255));
+    };
+    return GetSolidBrush(rt, MakeArgb(toByte(color.a), toByte(color.r), toByte(color.g), toByte(color.b)));
+}
+
+void D2DEngine::ClearRenderTargetCache(ID2D1RenderTarget* rt) noexcept {
+    if (!rt) return;
+    solidBrushCache_.erase(rt);
+}
+
+size_t D2DEngine::BrushCacheCount(ID2D1RenderTarget* rt) const noexcept {
+    if (!rt) return 0;
+    auto it = solidBrushCache_.find(rt);
+    return (it != solidBrushCache_.end()) ? it->second.size() : 0;
 }
 
 bool D2DEngine::SaveBgraToPng(const std::wstring& path, int width, int height, const uint8_t* bgra) const {
@@ -165,12 +225,17 @@ bool LayeredSurface::EnsureSize(D2DEngine& engine, int width, int height) {
         return false;
     }
 
+    ownerEngine_ = &engine;
     width_ = width;
     height_ = height;
     return true;
 }
 
 void LayeredSurface::Release() {
+    if (ownerEngine_ && rt_) {
+        ownerEngine_->ClearRenderTargetCache(rt_.Get());
+    }
+    ownerEngine_ = nullptr;
     rt_.Reset();
     if (memDc_ && oldBmp_) {
         ::SelectObject(memDc_.Get(), oldBmp_);
@@ -253,11 +318,12 @@ bool HwndCanvas::EnsureTarget(D2DEngine& engine, HWND hwnd, int width, int heigh
     D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(
         hwnd,
         D2D1::SizeU(static_cast<UINT32>(width), static_cast<UINT32>(height)),
-        D2D1_PRESENT_OPTIONS_NONE);
+        D2D1_PRESENT_OPTIONS_IMMEDIATELY);
 
     if (FAILED(engine.D2DFactory()->CreateHwndRenderTarget(rtProps, hwndProps, rt_.Put()))) {
         return false;
     }
+    ownerEngine_ = &engine;
     rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     width_ = width;
     height_ = height;
@@ -275,6 +341,10 @@ void HwndCanvas::Resize(int width, int height) {
 }
 
 void HwndCanvas::Release() {
+    if (ownerEngine_ && rt_) {
+        ownerEngine_->ClearRenderTargetCache(rt_.Get());
+    }
+    ownerEngine_ = nullptr;
     rt_.Reset();
     width_ = 0;
     height_ = 0;
@@ -473,7 +543,7 @@ void D2DTextBox::Draw(ID2D1RenderTarget* rt, D2DEngine& engine, float scale, boo
     if (!rt) return;
     float r = 7.0f * scale;
     uint32_t border = focused ? palette::kAccentBlue : palette::kBorderSubtle;
-    DrawGlassCard(rt, bounds, r, palette::kBgInput, border, focused ? 1.5f * scale : 1.0f);
+    DrawGlassCard(rt, engine, bounds, r, palette::kBgInput, border, focused ? 1.5f * scale : 1.0f);
 
     float padX = 10.0f * scale;
     D2D1_RECT_F textRect = D2D1::RectF(bounds.left + padX, bounds.top, bounds.right - padX, bounds.bottom);
@@ -485,8 +555,7 @@ void D2DTextBox::Draw(ID2D1RenderTarget* rt, D2DEngine& engine, float scale, boo
     uint32_t textColor = text.empty() ? palette::kTextMuted : palette::kTextPrimary;
 
     if (focused && selectAll && !text.empty()) {
-        ComPtr<ID2D1SolidColorBrush> selBrush;
-        rt->CreateSolidColorBrush(ArgbToD2D(0x455EA8FF), selBrush.Put());
+        auto selBrush = engine.GetSolidBrush(rt, 0x455EA8FF);
         if (selBrush) {
             D2D1_RECT_F selRc = D2D1::RectF(textRect.left, bounds.top + 4.0f * scale,
                                             textRect.right, bounds.bottom - 4.0f * scale);
@@ -494,8 +563,7 @@ void D2DTextBox::Draw(ID2D1RenderTarget* rt, D2DEngine& engine, float scale, boo
         }
     }
 
-    ComPtr<ID2D1SolidColorBrush> txtBrush;
-    rt->CreateSolidColorBrush(ArgbToD2D(textColor), txtBrush.Put());
+    auto txtBrush = engine.GetSolidBrush(rt, textColor);
     if (txtBrush && !shown.empty()) {
         rt->DrawTextW(shown.c_str(), static_cast<UINT32>(shown.size()), fmt.Get(), textRect, txtBrush.Get());
     }
@@ -516,8 +584,7 @@ void D2DTextBox::Draw(ID2D1RenderTarget* rt, D2DEngine& engine, float scale, boo
                 }
             }
         }
-        ComPtr<ID2D1SolidColorBrush> caretBrush;
-        rt->CreateSolidColorBrush(ArgbToD2D(palette::kAccentBlue), caretBrush.Put());
+        auto caretBrush = engine.GetSolidBrush(rt, palette::kAccentBlue);
         if (caretBrush) {
             float cyPad = 6.0f * scale;
             rt->DrawLine(D2D1::Point2F(caretX, bounds.top + cyPad),
@@ -531,15 +598,11 @@ void D2DTextBox::Draw(ID2D1RenderTarget* rt, D2DEngine& engine, float scale, boo
 // Drawing Primitives & 4 Veil Styles
 // ============================================================================
 
-void DrawVeilEmblem(ID2D1RenderTarget* rt, D2D1_RECT_F rect, float strokeScale) {
-    if (!rt) return;
+void DrawVeilEmblem(ID2D1RenderTarget* rt, D2DEngine& engine, D2D1_RECT_F rect, float strokeScale) {
+    if (!rt || !engine.D2DFactory()) return;
     float w = rect.right - rect.left;
     float h = rect.bottom - rect.top;
     if (w < 4.0f || h < 4.0f) return;
-
-    ComPtr<ID2D1Factory> factory;
-    rt->GetFactory(factory.Put());
-    if (!factory) return;
 
     float cx = (rect.left + rect.right) * 0.5f;
     float top = rect.top + h * 0.08f;
@@ -548,7 +611,7 @@ void DrawVeilEmblem(ID2D1RenderTarget* rt, D2D1_RECT_F rect, float strokeScale) 
     float halfW = w * 0.40f;
 
     ComPtr<ID2D1PathGeometry> shield;
-    if (SUCCEEDED(factory->CreatePathGeometry(shield.Put()))) {
+    if (SUCCEEDED(engine.D2DFactory()->CreatePathGeometry(shield.Put()))) {
         ComPtr<ID2D1GeometrySink> sink;
         if (SUCCEEDED(shield->Open(sink.Put()))) {
             sink->BeginFigure(D2D1::Point2F(cx, top), D2D1_FIGURE_BEGIN_FILLED);
@@ -580,8 +643,7 @@ void DrawVeilEmblem(ID2D1RenderTarget* rt, D2D1_RECT_F rect, float strokeScale) 
             }
         }
 
-        ComPtr<ID2D1SolidColorBrush> rim;
-        rt->CreateSolidColorBrush(ArgbToD2D(0xCCFFFFFF), rim.Put());
+        auto rim = engine.GetSolidBrush(rt, 0xCCFFFFFF);
         if (rim) {
             rt->DrawGeometry(shield.Get(), rim.Get(), std::max(1.0f, 1.3f * strokeScale));
             // Inner crisp V-veil chevron
@@ -662,8 +724,7 @@ void DrawVeilSurface(
                 }
 
                 // Subtle frosted micro-grid texture
-                ComPtr<ID2D1SolidColorBrush> frostLine;
-                rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.045f * effAlpha), frostLine.Put());
+                auto frostLine = engine.GetSolidBrush(rt, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.045f * effAlpha));
                 if (frostLine) {
                     float step = std::max(8.0f, 12.0f * scale);
                     for (float y = rect.top + step; y < rect.bottom; y += step) {
@@ -710,15 +771,12 @@ void DrawVeilSurface(
             }
 
             case VeilStyle::DiagonalHatchGrid: {
-                ComPtr<ID2D1SolidColorBrush> bgBrush;
-                rt->CreateSolidColorBrush(base, bgBrush.Put());
+                auto bgBrush = engine.GetSolidBrush(rt, base);
                 if (bgBrush) rt->FillRectangle(rect, bgBrush.Get());
 
                 // Crisp 45-degree security hatch striping
-                ComPtr<ID2D1SolidColorBrush> hatchBrush;
-                rt->CreateSolidColorBrush(D2D1::ColorF(accent.r, accent.g, accent.b, 0.16f * effAlpha), hatchBrush.Put());
-                ComPtr<ID2D1SolidColorBrush> subHatch;
-                rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f * effAlpha), subHatch.Put());
+                auto hatchBrush = engine.GetSolidBrush(rt, D2D1::ColorF(accent.r, accent.g, accent.b, 0.16f * effAlpha));
+                auto subHatch = engine.GetSolidBrush(rt, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f * effAlpha));
 
                 float spacing = std::max(14.0f, 18.0f * scale);
                 float span = w + h;
@@ -733,8 +791,7 @@ void DrawVeilSurface(
                 }
 
                 // Technical corner L-brackets
-                ComPtr<ID2D1SolidColorBrush> brkBrush;
-                rt->CreateSolidColorBrush(D2D1::ColorF(accent.r, accent.g, accent.b, 0.65f * effAlpha), brkBrush.Put());
+                auto brkBrush = engine.GetSolidBrush(rt, D2D1::ColorF(accent.r, accent.g, accent.b, 0.65f * effAlpha));
                 if (brkBrush && w > 64.0f && h > 48.0f) {
                     float m = 12.0f * scale;
                     float bl = std::min(18.0f * scale, std::min(w, h) * 0.18f);
@@ -756,8 +813,7 @@ void DrawVeilSurface(
             }
 
             case VeilStyle::MinimalSolid: {
-                ComPtr<ID2D1SolidColorBrush> bgBrush;
-                rt->CreateSolidColorBrush(base, bgBrush.Put());
+                auto bgBrush = engine.GetSolidBrush(rt, base);
                 if (bgBrush) rt->FillRectangle(rect, bgBrush.Get());
                 break;
             }
@@ -771,10 +827,8 @@ void DrawVeilSurface(
             float pillW = std::min(w - 24.0f * scale, 220.0f * scale);
 
             D2D1_RECT_F pillRc = D2D1::RectF(cx - pillW * 0.5f, cy - pillH * 0.5f, cx + pillW * 0.5f, cy + pillH * 0.5f);
-            ComPtr<ID2D1SolidColorBrush> pillBg;
-            ComPtr<ID2D1SolidColorBrush> pillRim;
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.05f, 0.07f, 0.11f, 0.68f * effAlpha), pillBg.Put());
-            rt->CreateSolidColorBrush(D2D1::ColorF(accent.r, accent.g, accent.b, 0.45f * effAlpha), pillRim.Put());
+            auto pillBg = engine.GetSolidBrush(rt, D2D1::ColorF(0.05f, 0.07f, 0.11f, 0.68f * effAlpha));
+            auto pillRim = engine.GetSolidBrush(rt, D2D1::ColorF(accent.r, accent.g, accent.b, 0.45f * effAlpha));
             D2D1_ROUNDED_RECT pr = D2D1::RoundedRect(pillRc, pillH * 0.5f, pillH * 0.5f);
             if (pillBg) rt->FillRoundedRectangle(pr, pillBg.Get());
             if (pillRim) rt->DrawRoundedRectangle(pr, pillRim.Get(), 1.0f * scale);
@@ -785,12 +839,11 @@ void DrawVeilSurface(
                 cy - iconSz * 0.5f,
                 pillRc.left + 10.0f * scale + iconSz,
                 cy + iconSz * 0.5f);
-            DrawVeilEmblem(rt, iconRc, scale * 0.7f);
+            DrawVeilEmblem(rt, engine, iconRc, scale * 0.7f);
 
             auto fmt = engine.CreateTextFormat(11.0f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            ComPtr<ID2D1SolidColorBrush> txtBrush;
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.97f, 1.0f, 0.92f * effAlpha), txtBrush.Put());
+            auto txtBrush = engine.GetSolidBrush(rt, D2D1::ColorF(0.95f, 0.97f, 1.0f, 0.92f * effAlpha));
             if (fmt && txtBrush && !badgeText.empty()) {
                 D2D1_RECT_F txtRc = D2D1::RectF(iconRc.right + 7.0f * scale, pillRc.top, pillRc.right - 10.0f * scale, pillRc.bottom);
                 rt->DrawTextW(badgeText.c_str(), static_cast<UINT32>(badgeText.size()), fmt.Get(), txtRc, txtBrush.Get());
@@ -803,15 +856,13 @@ void DrawVeilSurface(
             float tagH = 20.0f * scale;
             D2D1_RECT_F tagRc = D2D1::RectF(rect.right - tagW - 10.0f * scale, rect.top + 10.0f * scale,
                                             rect.right - 10.0f * scale, rect.top + 10.0f * scale + tagH);
-            ComPtr<ID2D1SolidColorBrush> tagBg;
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.12f, 0.20f, 0.78f * effAlpha), tagBg.Put());
+            auto tagBg = engine.GetSolidBrush(rt, D2D1::ColorF(0.08f, 0.12f, 0.20f, 0.78f * effAlpha));
             if (tagBg) {
                 rt->FillRoundedRectangle(D2D1::RoundedRect(tagRc, tagH * 0.5f, tagH * 0.5f), tagBg.Get());
             }
             auto fmt = engine.CreateTextFormat(9.0f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            ComPtr<ID2D1SolidColorBrush> tagTxt;
-            rt->CreateSolidColorBrush(D2D1::ColorF(accent.r, accent.g, accent.b, 0.95f * effAlpha), tagTxt.Put());
+            auto tagTxt = engine.GetSolidBrush(rt, D2D1::ColorF(accent.r, accent.g, accent.b, 0.95f * effAlpha));
             if (fmt && tagTxt) {
                 rt->DrawTextW(clickThroughText.c_str(), static_cast<UINT32>(clickThroughText.size()), fmt.Get(), tagRc, tagTxt.Get());
             }
@@ -822,8 +873,7 @@ void DrawVeilSurface(
     D2D1_COLOR_F rimCol = (style.style == VeilStyle::FrostedAcrylic)
         ? D2D1::ColorF(0.75f, 0.88f, 1.0f, 0.42f * effAlpha)
         : ArgbToD2D(style.accentColor, (style.style == VeilStyle::MinimalSolid ? 0.28f : 0.48f) * effAlpha);
-    ComPtr<ID2D1SolidColorBrush> rimBrush;
-    rt->CreateSolidColorBrush(rimCol, rimBrush.Put());
+    auto rimBrush = engine.GetSolidBrush(rt, rimCol);
     if (rimBrush) {
         D2D1_ROUNDED_RECT inset = D2D1::RoundedRect(
             D2D1::RectF(rect.left + 0.75f, rect.top + 0.75f, rect.right - 0.75f, rect.bottom - 0.75f),
@@ -833,8 +883,7 @@ void DrawVeilSurface(
 
     // Subtle corner resize pips on hovered interactive RegionVeil
     if (showResizeHandles && w > 50.0f && h > 40.0f) {
-        ComPtr<ID2D1SolidColorBrush> pipBrush;
-        rt->CreateSolidColorBrush(ArgbToD2D(style.accentColor, 0.90f), pipBrush.Put());
+        auto pipBrush = engine.GetSolidBrush(rt, ArgbToD2D(style.accentColor, 0.90f));
         if (pipBrush) {
             float pr = 3.5f * scale;
             float off = 6.0f * scale;
@@ -853,6 +902,7 @@ void DrawVeilSurface(
 
 void DrawGlassCard(
     ID2D1RenderTarget* rt,
+    D2DEngine& engine,
     D2D1_RECT_F rect,
     float radius,
     uint32_t fillArgb,
@@ -860,13 +910,13 @@ void DrawGlassCard(
     float borderWidth) {
     if (!rt) return;
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, radius, radius);
-    ComPtr<ID2D1SolidColorBrush> fillBrush;
-    rt->CreateSolidColorBrush(ArgbToD2D(fillArgb), fillBrush.Put());
-    if (fillBrush) rt->FillRoundedRectangle(rr, fillBrush.Get());
+    if ((fillArgb >> 24) > 0) {
+        auto fillBrush = engine.GetSolidBrush(rt, fillArgb);
+        if (fillBrush) rt->FillRoundedRectangle(rr, fillBrush.Get());
+    }
 
     if ((borderArgb >> 24) > 0 && borderWidth > 0.0f) {
-        ComPtr<ID2D1SolidColorBrush> borderBrush;
-        rt->CreateSolidColorBrush(ArgbToD2D(borderArgb), borderBrush.Put());
+        auto borderBrush = engine.GetSolidBrush(rt, borderArgb);
         if (borderBrush) {
             D2D1_ROUNDED_RECT inset = D2D1::RoundedRect(
                 D2D1::RectF(rect.left + 0.5f, rect.top + 0.5f, rect.right - 0.5f, rect.bottom - 0.5f),
@@ -908,13 +958,12 @@ void DrawPillButton(
         border = LerpArgb(palette::kBorderSubtle, hoverBorder, hb);
     }
 
-    DrawGlassCard(rt, rect, radius, fill, border, 1.0f);
+    DrawGlassCard(rt, engine, rect, radius, fill, border, 1.0f);
 
     auto fmt = engine.CreateTextFormat(fontDip * scale,
                                        (filledPrimary || active) ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_MEDIUM,
                                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    ComPtr<ID2D1SolidColorBrush> txtBrush;
-    rt->CreateSolidColorBrush(ArgbToD2D(textCol), txtBrush.Put());
+    auto txtBrush = engine.GetSolidBrush(rt, textCol);
     if (fmt && txtBrush && !label.empty()) {
         rt->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), fmt.Get(), rect, txtBrush.Get());
     }
@@ -922,6 +971,7 @@ void DrawPillButton(
 
 void DrawToggleSwitch(
     ID2D1RenderTarget* rt,
+    D2DEngine& engine,
     D2D1_RECT_F rect,
     bool on,
     bool hovered,
@@ -934,15 +984,14 @@ void DrawToggleSwitch(
     uint32_t offTrack = hovered ? 0xFF2B354C : 0xFF21293B;
     uint32_t trackCol = LerpArgb(offTrack, activeArgb, pos);
     uint32_t rimCol = LerpArgb(palette::kBorderSubtle, 0x55FFFFFF, pos);
-    DrawGlassCard(rt, rect, r, trackCol, rimCol, 1.0f);
+    DrawGlassCard(rt, engine, rect, r, trackCol, rimCol, 1.0f);
 
     float pad = std::max(2.0f, h * 0.14f);
     float knobR = r - pad;
     float cx = LerpFloat(rect.left + r, rect.right - r, pos);
     float cy = (rect.top + rect.bottom) * 0.5f;
 
-    ComPtr<ID2D1SolidColorBrush> knob;
-    rt->CreateSolidColorBrush(D2D1::ColorF(0.97f, 0.98f, 1.0f, 1.0f), knob.Put());
+    auto knob = engine.GetSolidBrush(rt, 0xFFF7FAFF);
     if (knob) {
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), knobR, knobR), knob.Get());
     }
@@ -950,6 +999,7 @@ void DrawToggleSwitch(
 
 void DrawSliderBar(
     ID2D1RenderTarget* rt,
+    D2DEngine& engine,
     D2D1_RECT_F rect,
     float normValue,
     bool hovered,
@@ -964,22 +1014,19 @@ void DrawSliderBar(
     if (right <= left) return;
 
     D2D1_RECT_F trackRc = D2D1::RectF(left, cy - trackH * 0.5f, right, cy + trackH * 0.5f);
-    ComPtr<ID2D1SolidColorBrush> bgBrush;
-    rt->CreateSolidColorBrush(ArgbToD2D(0xFF232C40), bgBrush.Put());
+    auto bgBrush = engine.GetSolidBrush(rt, 0xFF232C40);
     if (bgBrush) {
         rt->FillRoundedRectangle(D2D1::RoundedRect(trackRc, trackH * 0.5f, trackH * 0.5f), bgBrush.Get());
     }
 
     float knobX = left + (right - left) * normValue;
     D2D1_RECT_F fillRc = D2D1::RectF(left, cy - trackH * 0.5f, knobX, cy + trackH * 0.5f);
-    ComPtr<ID2D1SolidColorBrush> accentBrush;
-    rt->CreateSolidColorBrush(ArgbToD2D(accentArgb), accentBrush.Put());
+    auto accentBrush = engine.GetSolidBrush(rt, accentArgb);
     if (accentBrush) {
         rt->FillRoundedRectangle(D2D1::RoundedRect(fillRc, trackH * 0.5f, trackH * 0.5f), accentBrush.Get());
     }
 
-    ComPtr<ID2D1SolidColorBrush> knobBrush;
-    rt->CreateSolidColorBrush(D2D1::ColorF(0.98f, 0.99f, 1.0f, 1.0f), knobBrush.Put());
+    auto knobBrush = engine.GetSolidBrush(rt, 0xFFFAFCFF);
     if (knobBrush) {
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, cy), hovered ? knobR * 1.12f : knobR, hovered ? knobR * 1.12f : knobR), knobBrush.Get());
     }

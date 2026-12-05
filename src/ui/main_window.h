@@ -56,6 +56,9 @@ public:
     void ToggleFloatingPill();
     void StartSpotlightTour();
 
+    bool IsAnimating() const noexcept;
+    void TickFrame(float dtSec);
+
     // Renders the live Studio UI directly into an offscreen Direct2D PNG (for docs/preview.png)
     bool RenderPreviewToPng(const std::wstring& pngPath, int width = 1120, int height = 720);
 
@@ -91,8 +94,7 @@ private:
     void UpdateHover(float x, float y);
     void HandleSliderDrag(float x);
     void HandleHotkeyRecord(WPARAM vk);
-    void EnsureUiAnimRunning();
-    void StepUiAnimations();
+    void EnsureUiAnimRunning() noexcept;
     float TrackHoverAnim(uint64_t key, bool hovered);
     float TrackToggleAnim(uint64_t key, bool on);
     static uint64_t MakeItemKey(int action, int index, const std::string& strArg = {}, HWND hwndArg = nullptr) noexcept;
@@ -136,8 +138,8 @@ private:
 
     // Subtle fluid animations
     bool uiAnimRunning_ = false;
-    LARGE_INTEGER lastAnimTick_ = {};
-    LARGE_INTEGER perfFreq_ = {};
+    bool animRequestedDuringPaint_ = false;
+    bool sliderOverlayDirty_ = false;
     float animTabSlot_ = 0.0f;
     float animTabAlpha_ = 1.0f;
     float animTabSlideDip_ = 0.0f;
@@ -147,6 +149,9 @@ private:
 
     // Spotlight tour smooth position interpolation
     bool tourPosInit_ = false;
+    float pendingTourDt_ = 0.0f;
+    float tourPulseRad_ = 0.0f;
+    float tourDashOffset_ = 0.0f;
     float animTourCx_ = 0.0f;
     float animTourCy_ = 0.0f;
     float animTourRx_ = 60.0f;
@@ -169,12 +174,12 @@ private:
     // Spotlight Guided Tour state
     bool tourActive_ = false;
     int tourStep_ = 0; // 0..4
-    float tourAnimPhase_ = 0.0f;
     D2D1_RECT_F tourTargetRects_[5] = {};
     D2D1_RECT_F rcTourPrev_ = {};
     D2D1_RECT_F rcTourNext_ = {};
     D2D1_RECT_F rcTourSkip_ = {};
     int hoverTourBtn_ = 0;
+    float tourBtnHover_[3] = {};
 
     // Status banner (e.g. crash icon recovery notice)
     std::wstring statusNotice_;

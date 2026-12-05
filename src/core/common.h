@@ -558,13 +558,175 @@ inline bool SmoothToward(float& value, float target, float dtSec, float speed = 
         value = target;
         return changed;
     }
-    float alpha = 1.0f - std::exp(-speed * std::clamp(dtSec, 0.001f, 0.05f));
+    float alpha = 1.0f - std::exp(-speed * std::clamp(dtSec, 0.0005f, 0.05f));
     value += diff * alpha;
     if (std::fabs(target - value) <= eps) {
         value = target;
     }
     return true;
 }
+
+// ============================================================================
+// Display Refresh Rate (Hz) & VSync-Locked Frame Pacer
+// ============================================================================
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+inline double GetDwmRefreshRateHz() noexcept {
+    DWM_TIMING_INFO ti = {};
+    ti.cbSize = sizeof(ti);
+    if (SUCCEEDED(::DwmGetCompositionTimingInfo(nullptr, &ti)) &&
+        ti.rateRefresh.uiDenominator > 0 && ti.rateRefresh.uiNumerator > 0) {
+        double hz = static_cast<double>(ti.rateRefresh.uiNumerator) /
+                    static_cast<double>(ti.rateRefresh.uiDenominator);
+        if (hz >= 30.0 && hz <= 500.0) {
+            return hz;
+        }
+    }
+    return 0.0;
+}
+
+inline double GetMonitorRefreshRateHz(HWND hwnd = nullptr) noexcept {
+    HMONITOR mon = (hwnd && ::IsWindow(hwnd))
+        ? ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        : ::MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+
+    double monHz = 0.0;
+    if (mon) {
+        MONITORINFOEXW mi = {};
+        mi.cbSize = sizeof(mi);
+        if (::GetMonitorInfoW(mon, &mi)) {
+            DEVMODEW dm = {};
+            dm.dmSize = sizeof(dm);
+            if (::EnumDisplaySettingsExW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm, 0) &&
+                dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 500) {
+                monHz = static_cast<double>(dm.dmDisplayFrequency);
+            }
+        }
+    }
+
+    double dwmHz = GetDwmRefreshRateHz();
+    if (monHz > 0.0 && dwmHz > 0.0) {
+        // Use exact fractional DWM refresh rate when on the same Hz class (e.g. 143.998 / 59.94 Hz),
+        // or the window's own monitor Hz on mixed-Hz multi-monitor setups.
+        return (std::fabs(dwmHz - monHz) < 2.0) ? dwmHz : monHz;
+    }
+    if (monHz > 0.0) return std::clamp(monHz, 30.0, 500.0);
+    if (dwmHz > 0.0) return std::clamp(dwmHz, 30.0, 500.0);
+    return 60.0;
+}
+
+class FramePacer {
+public:
+    FramePacer() noexcept {
+        ::QueryPerformanceFrequency(&freq_);
+        ::QueryPerformanceCounter(&lastQpc_);
+        HANDLE h = ::CreateWaitableTimerExW(
+            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!h) {
+            h = ::CreateWaitableTimerW(nullptr, TRUE, nullptr);
+        }
+        waitTimer_.Reset(h);
+    }
+
+    FramePacer(const FramePacer&) = delete;
+    FramePacer& operator=(const FramePacer&) = delete;
+
+    void Reset() noexcept {
+        active_ = false;
+    }
+
+    // Locks frame delivery to the display's exact VBlank refresh rate (60/120/144/165/240/360 Hz).
+    // Returns real elapsed dtSec clamped safely for animation integration.
+    float WaitNextFrame(HWND hwnd = nullptr) noexcept {
+        LARGE_INTEGER now = {};
+        ::QueryPerformanceCounter(&now);
+
+        HMONITOR curMon = (hwnd && ::IsWindow(hwnd))
+            ? ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            : ::MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+
+        bool needQuery = !rateCached_ || (curMon != cachedMon_);
+        if (!needQuery && freq_.QuadPart > 0) {
+            double sinceQuery = static_cast<double>(now.QuadPart - lastRateQueryQpc_.QuadPart) /
+                                static_cast<double>(freq_.QuadPart);
+            if (sinceQuery >= 0.5) needQuery = true;
+        }
+        if (needQuery) {
+            cachedMon_ = curMon;
+            cachedMonHz_ = GetMonitorRefreshRateHz(hwnd);
+            cachedDwmHz_ = GetDwmRefreshRateHz();
+            lastRateQueryQpc_ = now;
+            rateCached_ = true;
+        }
+
+        double monHz = cachedMonHz_;
+        double dwmHz = cachedDwmHz_;
+        double targetSec = 1.0 / monHz;
+
+        if (!active_ || freq_.QuadPart <= 0) {
+            lastQpc_ = now;
+            active_ = true;
+            return static_cast<float>(std::clamp(targetSec, 0.001, 0.05));
+        }
+
+        auto elapsedSinceLast = [this](LARGE_INTEGER t) noexcept -> double {
+            return static_cast<double>(t.QuadPart - lastQpc_.QuadPart) /
+                   static_cast<double>(freq_.QuadPart);
+        };
+
+        // Use DwmFlush() whenever DWM's composition rate covers this monitor's refresh rate
+        // (true hardware VSync). Only bypass DwmFlush on mixed-Hz setups where the target window
+        // sits on a higher-Hz secondary monitor than the primary DWM clock.
+        bool useDwmFlush = (dwmHz <= 0.0) || (monHz <= dwmHz + 2.0);
+        if (useDwmFlush) {
+            HRESULT hr = ::DwmFlush();
+            ::QueryPerformanceCounter(&now);
+            double dt = elapsedSinceLast(now);
+            if (FAILED(hr) || dt < targetSec * 0.45) {
+                WaitRemaining(targetSec - dt);
+                ::QueryPerformanceCounter(&now);
+            }
+        } else {
+            double dt = elapsedSinceLast(now);
+            if (dt < targetSec * 0.92) {
+                WaitRemaining(targetSec - dt);
+                ::QueryPerformanceCounter(&now);
+            }
+        }
+
+        double finalDt = elapsedSinceLast(now);
+        lastQpc_ = now;
+        return static_cast<float>(std::clamp(finalDt, 0.0005, 0.05));
+    }
+
+private:
+    void WaitRemaining(double sec) noexcept {
+        if (sec <= 0.0003) return;
+        if (waitTimer_.Valid()) {
+            LARGE_INTEGER due = {};
+            due.QuadPart = -static_cast<LONGLONG>(sec * 10000000.0); // relative 100ns units
+            if (::SetWaitableTimer(waitTimer_.Get(), &due, 0, nullptr, nullptr, FALSE)) {
+                ::WaitForSingleObject(waitTimer_.Get(), 50);
+                return;
+            }
+        }
+        DWORD ms = static_cast<DWORD>(std::max(1.0, std::floor(sec * 1000.0)));
+        ::Sleep(ms);
+    }
+
+    LARGE_INTEGER freq_ = {};
+    LARGE_INTEGER lastQpc_ = {};
+    LARGE_INTEGER lastRateQueryQpc_ = {};
+    UniqueHandle waitTimer_;
+    HMONITOR cachedMon_ = nullptr;
+    double cachedMonHz_ = 60.0;
+    double cachedDwmHz_ = 0.0;
+    bool rateCached_ = false;
+    bool active_ = false;
+};
 
 inline uint32_t LerpArgb(uint32_t c0, uint32_t c1, float t) noexcept {
     t = std::clamp(t, 0.0f, 1.0f);

@@ -58,15 +58,16 @@ void TestUtf8AndColors(TestRunner& tr) {
     int db = std::abs(static_cast<int>(col & 0xFF) - static_cast<int>(backCol & 0xFF));
     tr.Check(hexOk && dr <= 1 && dg <= 1 && db <= 1, "Hex color & HSV <-> ARGB round-trip accuracy");
 
-    // Smooth animation easing & color interpolation convergence
+    // Smooth animation easing, color interpolation & monitor refresh rate query
     float animV = 0.0f;
     for (int step = 0; step < 60; ++step) {
         SmoothToward(animV, 1.0f, 0.016f, 20.0f, 0.002f);
     }
     uint32_t midCol = LerpArgb(0xFF000000u, 0xFFFFFFFFu, 0.5f);
     int midG = static_cast<int>((midCol >> 8) & 0xFFu);
-    tr.Check(std::fabs(animV - 1.0f) <= 0.002f && midG >= 127 && midG <= 128,
-             "Animation SmoothToward convergence & LerpArgb interpolation");
+    double hz = GetMonitorRefreshRateHz(nullptr);
+    tr.Check(std::fabs(animV - 1.0f) <= 0.002f && midG >= 127 && midG <= 128 && hz >= 30.0 && hz <= 500.0,
+             "Animation SmoothToward convergence, LerpArgb & monitor refresh rate (Hz) detection");
 }
 
 void TestJsonAndConfig(TestRunner& tr) {
@@ -310,11 +311,14 @@ void TestDirect2DAndOverlays(TestRunner& tr, HINSTANCE hInst) {
     if (!engOk) return;
 
     // Render all 4 Veil Styles onto an offscreen LayeredSurface and verify non-empty premultiplied pixels
+    // plus DirectWrite TextFormat & per-target SolidColorBrush cache reuse and invalidation on Release()
     bool stylesOk = true;
+    bool cacheOk = false;
     LayeredSurface surf;
     if (!surf.EnsureSize(engine, 240, 140)) {
         stylesOk = false;
     } else {
+        ID2D1RenderTarget* capturedRt = nullptr;
         for (int i = 0; i < 4; ++i) {
             StyleSettings st;
             st.style = static_cast<VeilStyle>(i);
@@ -323,6 +327,7 @@ void TestDirect2DAndOverlays(TestRunner& tr, HINSTANCE hInst) {
             st.showBadge = true;
             auto* rt = surf.BeginDraw();
             if (!rt) { stylesOk = false; break; }
+            capturedRt = rt;
             DrawVeilSurface(rt, engine, D2D1::RectF(0, 0, 240, 140), st, L"VEIL TEST", 1.0f, 1.0f, true, L"CLICK-THROUGH", true);
             if (!surf.EndDrawOnly()) { stylesOk = false; break; }
             // Check center pixel has non-zero alpha
@@ -330,8 +335,18 @@ void TestDirect2DAndOverlays(TestRunner& tr, HINSTANCE hInst) {
             size_t midIdx = (70 * 240 + 120) * 4;
             if (!px || px[midIdx + 3] == 0) { stylesOk = false; break; }
         }
+        auto fmtA = engine.CreateTextFormat(12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        auto fmtB = engine.CreateTextFormat(12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        auto fmtWrap = engine.CreateTextFormat(12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+        size_t brushCountBefore = engine.BrushCacheCount(capturedRt);
+        surf.Release();
+        size_t brushCountAfter = engine.BrushCacheCount(capturedRt);
+        cacheOk = (fmtA && fmtB && fmtA.Get() == fmtB.Get() && fmtWrap && fmtWrap.Get() != fmtA.Get() &&
+                   brushCountBefore > 0 && brushCountAfter == 0);
     }
     tr.Check(stylesOk, "Direct2D rendering of all 4 Veil Styles (Frosted, Obsidian, Hatch, Minimal)");
+    tr.Check(cacheOk, "Direct2D/DirectWrite text format & per-target brush cache reuse and release invalidation");
 
     // Real Overlay HWND + WDA_NONE vs WDA_EXCLUDEFROMCAPTURE + Click-Through + Peek + Floating Pill
     OverlayManager overlays(engine);

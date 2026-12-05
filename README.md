@@ -1,10 +1,10 @@
 # VEIL — Native Windows Live Screen Share & Privacy Veil
 
 <p align="center">
-  <img src="docs/preview.png" alt="VEIL Studio Noir Glass Preview" width="900">
+  <img src="docs/preview.png" alt="VEIL Studio Classic Modern Preview" width="960">
 </p>
 
-**VEIL**, canlı ekran paylaşımı (Discord, OBS, Zoom, Teams), yayın ve sunumlar sırasında hassas pencereleri, özel ekran bölgelerini veya tüm monitörleri anında gizleyen **sıfır dış bağımlılıklı, tek taşınabilir `.exe` (~660 KB)** Windows gizlilik perdesi aracıdır.
+**VEIL**, canlı ekran paylaşımı (Discord, OBS, Zoom, Teams), yayın ve sunumlar sırasında hassas pencereleri, özel ekran bölgelerini veya tüm monitörleri anında gizleyen **sıfır dış bağımlılıklı, tek taşınabilir `.exe` (~680 KB)** Windows gizlilik perdesi aracıdır.
 
 Saf **C++17 + Win32 + Direct2D + DirectWrite + WIC + DWM** ile geliştirilmiştir — Electron, WebView2, Qt, .NET veya harici çalışma zamanı DLL'i gerektirmez.
 

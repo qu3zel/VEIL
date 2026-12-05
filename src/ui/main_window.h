@@ -59,8 +59,8 @@ public:
     bool IsAnimating() const noexcept;
     void TickFrame(float dtSec);
 
-    // Renders the live Studio UI directly into an offscreen Direct2D PNG (for docs/preview.png)
-    bool RenderPreviewToPng(const std::wstring& pngPath, int width = 1120, int height = 720);
+    // Renders a Classic Modern showcase poster with live Direct2D Studio UI (for docs/preview.png)
+    bool RenderPreviewToPng(const std::wstring& pngPath, int width = 1440, int height = 900);
 
 private:
     struct ClickItem {

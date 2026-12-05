@@ -517,46 +517,497 @@ void MainWindow::PersistConfig() {
 }
 
 // ============================================================================
-// Offscreen Preview Renderer (docs/preview.png)
+// Offscreen Classic Modern Preview Showcase Renderer (docs/preview.png)
 // ============================================================================
 
 bool MainWindow::RenderPreviewToPng(const std::wstring& pngPath, int width, int height) {
-    LayeredSurface surf;
-    if (!surf.EnsureSize(engine_, width, height)) return false;
+    if (!engine_.IsReady()) return false;
+    width = std::max(1200, width);
+    height = std::max(760, height);
 
-    // Populate clean preview state if live window list is empty
-    bool hadTour = tourActive_;
+    const float fw = static_cast<float>(width);
+    const float fh = static_cast<float>(height);
+    const float ps = std::min(fw / 1440.0f, fh / 900.0f);
+
+    // 1. Render authentic live English VEIL Studio window onto dedicated offscreen surface
+    const int studioW = std::max(640, static_cast<int>(std::lround(988.0f * ps)));
+    const int studioH = std::max(440, static_cast<int>(std::lround(636.0f * ps)));
+    LayeredSurface studioSurf;
+    if (!studioSurf.EnsureSize(engine_, studioW, studioH)) return false;
+
+    const bool hadTour = tourActive_;
+    const StudioTab prevTab = activeTab_;
+    const float prevSlot = animTabSlot_;
+    const float prevAlpha = animTabAlpha_;
+    const float prevSlide = animTabSlideDip_;
+    const std::string prevLang = config_.language;
+
     tourActive_ = false;
-    StudioTab prevTab = activeTab_;
-    float prevSlot = animTabSlot_;
-    float prevAlpha = animTabAlpha_;
-    float prevSlide = animTabSlideDip_;
     activeTab_ = StudioTab::Appearance;
     animTabSlot_ = static_cast<float>(StudioTab::Appearance);
     animTabAlpha_ = 1.0f;
     animTabSlideDip_ = 0.0f;
+    config_.language = "en";
 
-    auto* rt = surf.BeginDraw();
-    if (!rt) {
+    auto restoreState = MakeScopeExit([&]() {
         tourActive_ = hadTour;
         activeTab_ = prevTab;
         animTabSlot_ = prevSlot;
         animTabAlpha_ = prevAlpha;
         animTabSlideDip_ = prevSlide;
+        config_.language = prevLang;
+    });
+
+    if (auto* srt = studioSurf.BeginDraw()) {
+        RenderScene(srt, static_cast<float>(studioW), static_cast<float>(studioH), 0.95f * ps);
+        if (!studioSurf.EndDrawOnly() || !studioSurf.PixelData()) return false;
+    } else {
         return false;
     }
 
-    RenderScene(rt, static_cast<float>(width), static_cast<float>(height), 1.0f);
-    bool ok = surf.EndDrawOnly();
+    // 2. Compose the Classic Modern architectural showcase poster
+    LayeredSurface posterSurf;
+    if (!posterSurf.EnsureSize(engine_, width, height)) return false;
+    auto* rt = posterSurf.BeginDraw();
+    if (!rt) return false;
 
-    tourActive_ = hadTour;
-    activeTab_ = prevTab;
-    animTabSlot_ = prevSlot;
-    animTabAlpha_ = prevAlpha;
-    animTabSlideDip_ = prevSlide;
+    auto makeSerifFmt = [&](float px, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT ha = DWRITE_TEXT_ALIGNMENT_LEADING) {
+        ComPtr<IDWriteTextFormat> fmt;
+        if (engine_.DWriteFactory()) {
+            if (SUCCEEDED(engine_.DWriteFactory()->CreateTextFormat(
+                    L"Georgia", nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    std::max(8.0f, px), L"", fmt.Put())) && fmt) {
+                fmt->SetTextAlignment(ha);
+                fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+        }
+        return fmt;
+    };
 
-    if (!ok || !surf.PixelData()) return false;
-    return engine_.SaveBgraToPng(pngPath, width, height, surf.PixelData());
+    // Deep obsidian studio backdrop gradient
+    {
+        D2D1_GRADIENT_STOP bgStops[3] = {
+            {0.0f, ArgbToD2D(0xFF06090F)},
+            {0.52f, ArgbToD2D(0xFF0B111E)},
+            {1.0f, ArgbToD2D(0xFF070A12)}
+        };
+        ComPtr<ID2D1GradientStopCollection> gsc;
+        ComPtr<ID2D1LinearGradientBrush> grad;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(bgStops, 3, gsc.Put())) &&
+            SUCCEEDED(rt->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(fw, fh)),
+                gsc.Get(), grad.Put()))) {
+            rt->FillRectangle(D2D1::RectF(0, 0, fw, fh), grad.Get());
+        }
+    }
+
+    // Subtle multi-source editorial ambient lighting (warm champagne + sapphire + violet)
+    auto drawRadialGlow = [&](float cx, float cy, float rx, float ry, uint32_t centerArgb) {
+        D2D1_GRADIENT_STOP stops[2] = {
+            {0.0f, ArgbToD2D(centerArgb)},
+            {1.0f, ArgbToD2D(centerArgb & 0x00FFFFFFu)}
+        };
+        ComPtr<ID2D1GradientStopCollection> gsc;
+        ComPtr<ID2D1RadialGradientBrush> rgrad;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, gsc.Put())) &&
+            SUCCEEDED(rt->CreateRadialGradientBrush(
+                D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0, 0), rx, ry),
+                gsc.Get(), rgrad.Put()))) {
+            rt->FillRectangle(D2D1::RectF(0, 0, fw, fh), rgrad.Get());
+        }
+    };
+    drawRadialGlow(fw * 0.14f, fh * 0.08f, fw * 0.36f, fh * 0.32f, 0x16E2C89C); // Warm classic champagne glow
+    drawRadialGlow(fw * 0.44f, fh * 0.14f, fw * 0.45f, fh * 0.42f, 0x1C5EA8FF); // Sapphire top light
+    drawRadialGlow(fw * 0.88f, fh * 0.86f, fw * 0.42f, fh * 0.44f, 0x1A8B5CF6); // Royal violet depth glow
+
+    // Fine architectural drafting grid inside poster frame
+    const float frameInset = 18.0f * ps;
+    const D2D1_RECT_F outerFrame = D2D1::RectF(frameInset, frameInset, fw - frameInset, fh - frameInset);
+    {
+        ScopedAxisClip gridClip(rt, outerFrame);
+        auto gridBr = engine_.GetSolidBrush(rt, 0x07FFFFFF);
+        if (gridBr) {
+            const float step = 48.0f * ps;
+            for (float gx = outerFrame.left + step; gx < outerFrame.right; gx += step) {
+                rt->DrawLine(D2D1::Point2F(gx, outerFrame.top), D2D1::Point2F(gx, outerFrame.bottom), gridBr.Get(), 1.0f);
+            }
+            for (float gy = outerFrame.top + step; gy < outerFrame.bottom; gy += step) {
+                rt->DrawLine(D2D1::Point2F(outerFrame.left, gy), D2D1::Point2F(outerFrame.right, gy), gridBr.Get(), 1.0f);
+            }
+        }
+    }
+
+    // Classic Modern double-hairline frame + champagne corner registration brackets
+    {
+        auto rimOuter = engine_.GetSolidBrush(rt, 0x1EFFFFFF);
+        auto rimInner = engine_.GetSolidBrush(rt, 0x0BFFFFFF);
+        auto goldBr = engine_.GetSolidBrush(rt, 0x8CD4BA8A);
+        if (rimOuter) rt->DrawRectangle(outerFrame, rimOuter.Get(), 1.0f);
+        D2D1_RECT_F innerFrame = D2D1::RectF(frameInset + 5.0f * ps, frameInset + 5.0f * ps,
+                                             fw - frameInset - 5.0f * ps, fh - frameInset - 5.0f * ps);
+        if (rimInner) rt->DrawRectangle(innerFrame, rimInner.Get(), 1.0f);
+        if (goldBr) {
+            const float tk = 16.0f * ps;
+            const float sw = 1.6f * ps;
+            // TL
+            rt->DrawLine(D2D1::Point2F(outerFrame.left, outerFrame.top), D2D1::Point2F(outerFrame.left + tk, outerFrame.top), goldBr.Get(), sw);
+            rt->DrawLine(D2D1::Point2F(outerFrame.left, outerFrame.top), D2D1::Point2F(outerFrame.left, outerFrame.top + tk), goldBr.Get(), sw);
+            // TR
+            rt->DrawLine(D2D1::Point2F(outerFrame.right, outerFrame.top), D2D1::Point2F(outerFrame.right - tk, outerFrame.top), goldBr.Get(), sw);
+            rt->DrawLine(D2D1::Point2F(outerFrame.right, outerFrame.top), D2D1::Point2F(outerFrame.right, outerFrame.top + tk), goldBr.Get(), sw);
+            // BL
+            rt->DrawLine(D2D1::Point2F(outerFrame.left, outerFrame.bottom), D2D1::Point2F(outerFrame.left + tk, outerFrame.bottom), goldBr.Get(), sw);
+            rt->DrawLine(D2D1::Point2F(outerFrame.left, outerFrame.bottom), D2D1::Point2F(outerFrame.left, outerFrame.bottom - tk), goldBr.Get(), sw);
+            // BR
+            rt->DrawLine(D2D1::Point2F(outerFrame.right, outerFrame.bottom), D2D1::Point2F(outerFrame.right - tk, outerFrame.bottom), goldBr.Get(), sw);
+            rt->DrawLine(D2D1::Point2F(outerFrame.right, outerFrame.bottom), D2D1::Point2F(outerFrame.right, outerFrame.bottom - tk), goldBr.Get(), sw);
+        }
+    }
+
+    const float padX = 52.0f * ps;
+    const uint32_t kChampagne = 0xFFD8C29B;
+
+    auto goldBr   = engine_.GetSolidBrush(rt, kChampagne);
+    auto txtPriBr = engine_.GetSolidBrush(rt, 0xFFF5F7FC);
+    auto txtSecBr = engine_.GetSolidBrush(rt, 0xFFB7C4DA);
+    auto txtMutBr = engine_.GetSolidBrush(rt, 0xFF7B8BA6);
+    auto hairBr   = engine_.GetSolidBrush(rt, 0x22FFFFFF);
+
+    // 3. Top Editorial Header
+    {
+        auto eyebrowFmt = engine_.CreateTextFormat(10.0f * ps, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        auto wordmarkFmt = makeSerifFmt(33.0f * ps, DWRITE_FONT_WEIGHT_BOLD);
+        auto taglineFmt = engine_.CreateTextFormat(18.0f * ps, DWRITE_FONT_WEIGHT_LIGHT);
+        auto subCapFmt = engine_.CreateTextFormat(11.5f * ps, DWRITE_FONT_WEIGHT_REGULAR);
+
+        const std::wstring eyebrow = L"N A T I V E   W I N D O W S   P R I V A C Y   S T U D I O   \u00B7   v 1 . 0";
+        if (eyebrowFmt && goldBr) {
+            rt->DrawTextW(eyebrow.c_str(), static_cast<UINT32>(eyebrow.size()), eyebrowFmt.Get(),
+                          D2D1::RectF(padX, 34.0f * ps, fw * 0.65f, 52.0f * ps), goldBr.Get());
+        }
+
+        const float embSz = 38.0f * ps;
+        DrawVeilEmblem(rt, engine_, D2D1::RectF(padX, 60.0f * ps, padX + embSz, 60.0f * ps + embSz), 1.25f * ps);
+
+        if (wordmarkFmt && txtPriBr) {
+            rt->DrawTextW(L"VEIL", 4, wordmarkFmt.Get(),
+                          D2D1::RectF(padX + 48.0f * ps, 54.0f * ps, padX + 162.0f * ps, 102.0f * ps), txtPriBr.Get());
+        }
+
+        auto divGold = engine_.GetSolidBrush(rt, 0x45D8C29B);
+        if (divGold) {
+            rt->DrawLine(D2D1::Point2F(padX + 164.0f * ps, 62.0f * ps),
+                         D2D1::Point2F(padX + 164.0f * ps, 98.0f * ps), divGold.Get(), 1.2f * ps);
+        }
+
+        const std::wstring tagline = L"Live Screen-Share & Privacy Veil";
+        if (taglineFmt && txtSecBr) {
+            rt->DrawTextW(tagline.c_str(), static_cast<UINT32>(tagline.size()), taglineFmt.Get(),
+                          D2D1::RectF(padX + 182.0f * ps, 55.0f * ps, padX + 640.0f * ps, 82.0f * ps), txtSecBr.Get());
+        }
+        const std::wstring subCap = L"Instant Direct2D window shields, click-through regions & multi-monitor panic curtain";
+        if (subCapFmt && txtMutBr) {
+            rt->DrawTextW(subCap.c_str(), static_cast<UINT32>(subCap.size()), subCapFmt.Get(),
+                          D2D1::RectF(padX + 182.0f * ps, 83.0f * ps, padX + 760.0f * ps, 104.0f * ps), txtMutBr.Get());
+        }
+
+        // Right-aligned Classic Modern spec badges
+        auto badgeFmt = engine_.CreateTextFormat(10.8f * ps, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+        struct SpecBadge {
+            const wchar_t* text;
+            float w;
+            uint32_t borderArgb;
+            uint32_t textArgb;
+        };
+        const SpecBadge badges[3] = {
+            {L"~680 KB Portable",   132.0f * ps, 0x558B5CF6, 0xFFD4C4FF},
+            {L"Zero Dependencies",  136.0f * ps, 0x555EA8FF, 0xFFB8DAFF},
+            {L"C++17  \u00B7  Direct2D", 128.0f * ps, 0x55D8C29B, kChampagne}
+        };
+        float bx = fw - padX;
+        const float by = 64.0f * ps;
+        const float bh = 30.0f * ps;
+        for (const auto& b : badges) {
+            D2D1_RECT_F rc = D2D1::RectF(bx - b.w, by, bx, by + bh);
+            DrawGlassCard(rt, engine_, rc, bh * 0.5f, 0xCC0E1422, b.borderArgb, 1.0f);
+            auto bBr = engine_.GetSolidBrush(rt, b.textArgb);
+            if (badgeFmt && bBr) {
+                rt->DrawTextW(b.text, static_cast<UINT32>(std::wcslen(b.text)), badgeFmt.Get(), rc, bBr.Get());
+            }
+            bx = rc.left - 10.0f * ps;
+        }
+    }
+
+    // 4. Main Centerpiece — Elevated Authentic English VEIL Studio Window
+    const float stageTop = 136.0f * ps;
+    const D2D1_RECT_F studioRc = D2D1::RectF(padX, stageTop, padX + static_cast<float>(studioW), stageTop + static_cast<float>(studioH));
+    {
+        // Multi-layered soft atmospheric elevation drop shadow
+        for (int i = 10; i >= 1; --i) {
+            float spread = static_cast<float>(i) * 2.8f * ps;
+            float yOff = static_cast<float>(i) * 1.4f * ps;
+            uint8_t a = static_cast<uint8_t>(std::max(3, 24 - i * 2));
+            auto shBr = engine_.GetSolidBrush(rt, MakeArgb(a, 0, 2, 8));
+            if (shBr) {
+                D2D1_RECT_F sr = D2D1::RectF(studioRc.left - spread, studioRc.top - spread * 0.45f + yOff,
+                                             studioRc.right + spread, studioRc.bottom + spread * 0.85f + yOff);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(sr, 14.0f * ps + spread * 0.35f, 14.0f * ps + spread * 0.35f), shBr.Get());
+            }
+        }
+
+        // Composite pixel-sharp English Studio bitmap inside rounded glass clip
+        ComPtr<ID2D1Bitmap> studioBmp;
+        D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        if (SUCCEEDED(rt->CreateBitmap(
+                D2D1::SizeU(static_cast<UINT32>(studioW), static_cast<UINT32>(studioH)),
+                studioSurf.PixelData(),
+                static_cast<UINT32>(studioW * 4),
+                bp,
+                studioBmp.Put())) && studioBmp) {
+            ScopedRoundedClip clip(engine_.D2DFactory(), rt, D2D1::RoundedRect(studioRc, 14.0f * ps, 14.0f * ps));
+            rt->DrawBitmap(studioBmp.Get(), studioRc, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+
+        // Crisp luminous glass window rim & top specular bevel
+        DrawGlassCard(rt, engine_, studioRc, 14.0f * ps, 0x00000000, 0x557FA8E8, 1.25f * ps);
+        auto specBr = engine_.GetSolidBrush(rt, 0x30FFFFFF);
+        if (specBr) {
+            rt->DrawLine(D2D1::Point2F(studioRc.left + 22.0f * ps, studioRc.top + 1.0f),
+                         D2D1::Point2F(studioRc.right - 22.0f * ps, studioRc.top + 1.0f),
+                         specBr.Get(), 1.0f);
+        }
+    }
+
+    // 5. Right Editorial Showcase Column — Authentic Direct2D Live Components
+    const float colL = studioRc.right + 26.0f * ps;
+    const float colR = fw - padX;
+    const float colW = colR - colL;
+    auto cardKickerFmt = engine_.CreateTextFormat(9.8f * ps, DWRITE_FONT_WEIGHT_BOLD);
+    auto cardSubFmt    = engine_.CreateTextFormat(10.8f * ps, DWRITE_FONT_WEIGHT_REGULAR);
+    auto tagFmt        = engine_.CreateTextFormat(8.6f * ps, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    auto drawShowcaseCardHeader = [&](D2D1_RECT_F cardRc, const wchar_t* kicker, const wchar_t* sub,
+                                      const wchar_t* tag, uint32_t tagColor) {
+        DrawGlassCard(rt, engine_, cardRc, 13.0f * ps, 0xE60D1320, 0x24FFFFFF, 1.0f);
+        // Subtle top editorial accent hairline
+        auto topAcc = engine_.GetSolidBrush(rt, (tagColor & 0x00FFFFFFu) | 0x66000000u);
+        if (topAcc) {
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(cardRc.left + 16.0f * ps, cardRc.top + 1.0f,
+                                              cardRc.left + 68.0f * ps, cardRc.top + 3.0f * ps), 1.0f, 1.0f),
+                topAcc.Get());
+        }
+        const float px = 16.0f * ps;
+        if (cardKickerFmt && goldBr) {
+            rt->DrawTextW(kicker, static_cast<UINT32>(std::wcslen(kicker)), cardKickerFmt.Get(),
+                          D2D1::RectF(cardRc.left + px, cardRc.top + 13.0f * ps, cardRc.right - 108.0f * ps, cardRc.top + 29.0f * ps),
+                          goldBr.Get());
+        }
+        D2D1_RECT_F tagRc = D2D1::RectF(cardRc.right - px - 96.0f * ps, cardRc.top + 12.0f * ps,
+                                        cardRc.right - px, cardRc.top + 30.0f * ps);
+        DrawGlassCard(rt, engine_, tagRc, 9.0f * ps, (tagColor & 0x00FFFFFFu) | 0x22000000u,
+                      (tagColor & 0x00FFFFFFu) | 0x77000000u, 1.0f);
+        auto tBr = engine_.GetSolidBrush(rt, tagColor);
+        if (tagFmt && tBr) {
+            rt->DrawTextW(tag, static_cast<UINT32>(std::wcslen(tag)), tagFmt.Get(), tagRc, tBr.Get());
+        }
+        if (cardSubFmt && txtMutBr) {
+            rt->DrawTextW(sub, static_cast<UINT32>(std::wcslen(sub)), cardSubFmt.Get(),
+                          D2D1::RectF(cardRc.left + px, cardRc.top + 33.0f * ps, cardRc.right - px, cardRc.top + 52.0f * ps),
+                          txtMutBr.Get());
+        }
+    };
+
+    // Card 1: Capture-Hidden Floating Control Pill
+    const D2D1_RECT_F c1 = D2D1::RectF(colL, stageTop, colR, stageTop + 132.0f * ps);
+    drawShowcaseCardHeader(c1, L"FLOATING PILL", L"Corner control dock hidden from capture.",
+                           L"HIDDEN IN OBS", palette::kSuccessGreen);
+    {
+        const float pillPad = 14.0f * ps;
+        const D2D1_RECT_F pillRc = D2D1::RectF(c1.left + pillPad, c1.top + 66.0f * ps, c1.right - pillPad, c1.top + 110.0f * ps);
+        const float ph = pillRc.bottom - pillRc.top;
+        DrawGlassCard(rt, engine_, pillRc, ph * 0.5f, 0xF50A0F1A, 0x775EA8FF, 1.25f * ps);
+
+        const float innerPad = 6.0f * ps;
+        const float btnH = ph - 12.0f * ps;
+        const float by = pillRc.top + 6.0f * ps;
+        const float bGap = 4.5f * ps;
+        const float badgeW = 50.0f * ps;
+        D2D1_RECT_F badgeRc = D2D1::RectF(pillRc.left + innerPad, by, pillRc.left + innerPad + badgeW, by + btnH);
+        DrawGlassCard(rt, engine_, badgeRc, btnH * 0.5f, 0xFF141C2D, 0x885EA8FF, 1.0f);
+        const float eSz = 16.0f * ps;
+        DrawVeilEmblem(rt, engine_, D2D1::RectF(badgeRc.left + 6.0f * ps, (badgeRc.top + badgeRc.bottom - eSz) * 0.5f,
+                                                badgeRc.left + 6.0f * ps + eSz, (badgeRc.top + badgeRc.bottom + eSz) * 0.5f), 0.6f * ps);
+        auto cntFmt = engine_.CreateTextFormat(10.5f * ps, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
+                                               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+        auto cntBr = engine_.GetSolidBrush(rt, palette::kAccentBlue);
+        if (cntFmt && cntBr) {
+            rt->DrawTextW(L"2", 1, cntFmt.Get(), D2D1::RectF(badgeRc.left + 22.0f * ps, badgeRc.top, badgeRc.right - 4.0f * ps, badgeRc.bottom), cntBr.Get());
+        }
+
+        const float availW = (pillRc.right - innerPad) - (badgeRc.right + bGap);
+        const float bw = (availW - bGap * 3.0f) / 4.0f;
+        float bx = badgeRc.right + bGap;
+        DrawPillButton(rt, engine_, D2D1::RectF(bx, by, bx + bw, by + btnH), L"Panic", ps, false, false, palette::kDangerRose, false, 9.0f, 0.25f);
+        bx += bw + bGap;
+        DrawPillButton(rt, engine_, D2D1::RectF(bx, by, bx + bw, by + btnH), L"Present", ps, false, true, palette::kSuccessGreen, true, 8.8f, 0.0f);
+        bx += bw + bGap;
+        DrawPillButton(rt, engine_, D2D1::RectF(bx, by, bx + bw, by + btnH), L"Region", ps, false, false, palette::kAccentBlue, false, 8.8f, 0.0f);
+        bx += bw + bGap;
+        DrawPillButton(rt, engine_, D2D1::RectF(bx, by, bx + bw, by + btnH), L"Pick", ps, false, false, palette::kAccentViolet, false, 8.8f, 0.0f);
+    }
+
+    // Card 2: Live Click-Through Region Veil (Diagonal Hatch Grid)
+    const D2D1_RECT_F c2 = D2D1::RectF(colL, c1.bottom + 18.0f * ps, colR, c1.bottom + 18.0f * ps + 234.0f * ps);
+    drawShowcaseCardHeader(c2, L"REGION VEIL", L"Draggable mask with Click-Through & Peek.",
+                           L"ON STREAM", palette::kAccentBlue);
+    {
+        const float m = 16.0f * ps;
+        const D2D1_RECT_F stageRc = D2D1::RectF(c2.left + m, c2.top + 60.0f * ps, c2.right - m, c2.bottom - m);
+        DrawGlassCard(rt, engine_, stageRc, 10.0f * ps, 0xFF0A101D, 0x1AFFFFFF, 1.0f);
+        {
+            ScopedAxisClip stageClip(rt, stageRc);
+            auto monoFmt = engine_.CreateTextFormat(9.5f * ps, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+            auto dimCodeBr = engine_.GetSolidBrush(rt, 0xFF455773);
+            const wchar_t* secretRows[5] = {
+                L"DISCORD_DM: \"prod key is live\"",
+                L"STRIPE_KEY=sk_live_98a7c4...",
+                L"BANK_IBAN=TR42 0006 2001...",
+                L"AUTH_TOKEN=eyJhbGciOiJI...",
+                L"SSH_PASS=9vK!pL2#qX8..."
+            };
+            for (int i = 0; i < 5; ++i) {
+                if (monoFmt && dimCodeBr) {
+                    float ly = stageRc.top + (12.0f + i * 26.0f) * ps;
+                    rt->DrawTextW(secretRows[i], static_cast<UINT32>(std::wcslen(secretRows[i])), monoFmt.Get(),
+                                  D2D1::RectF(stageRc.left + 12.0f * ps, ly, stageRc.right - 12.0f * ps, ly + 20.0f * ps),
+                                  dimCodeBr.Get());
+                }
+            }
+
+            StyleSettings hatchStyle;
+            hatchStyle.style = VeilStyle::DiagonalHatchGrid;
+            hatchStyle.primaryColor = 0xFF0E1524;
+            hatchStyle.accentColor = 0xFF5EA8FF;
+            hatchStyle.opacity = 0.86f;
+            hatchStyle.cornerRadius = 10.0f;
+            hatchStyle.showBadge = true;
+            D2D1_RECT_F veilRc = D2D1::RectF(stageRc.left + 8.0f * ps, stageRc.top + 8.0f * ps,
+                                             stageRc.right - 8.0f * ps, stageRc.bottom - 8.0f * ps);
+            DrawVeilSurface(rt, engine_, veilRc, hatchStyle, L"PRIVATE CHAT", 0.88f * ps, 1.0f, true, L"CLICK-THROUGH", true);
+        }
+    }
+
+    // Card 3: Multi-Monitor Instant Panic Veil
+    const D2D1_RECT_F c3 = D2D1::RectF(colL, c2.bottom + 18.0f * ps, colR, studioRc.bottom);
+    drawShowcaseCardHeader(c3, L"PANIC CURTAIN", L"Animated shield across every display.",
+                           L"CTRL+SHIFT+SPC", palette::kDangerRose);
+    {
+        const float m = 16.0f * ps;
+        const D2D1_RECT_F panRc = D2D1::RectF(c3.left + m, c3.top + 60.0f * ps, c3.right - m, c3.bottom - m);
+        {
+            ScopedRoundedClip panClip(engine_.D2DFactory(), rt, D2D1::RoundedRect(panRc, 10.0f * ps, 10.0f * ps));
+            auto panBg = engine_.GetSolidBrush(rt, 0xFF070A12);
+            if (panBg) rt->FillRectangle(panRc, panBg.Get());
+
+            float pcx = (panRc.left + panRc.right) * 0.5f;
+            float pcy = (panRc.top + panRc.bottom) * 0.5f;
+            D2D1_GRADIENT_STOP pStops[2] = {
+                {0.0f, ArgbToD2D(0x365EA8FF)},
+                {1.0f, ArgbToD2D(0x00070A12)}
+            };
+            ComPtr<ID2D1GradientStopCollection> pgsc;
+            ComPtr<ID2D1RadialGradientBrush> pgrad;
+            if (SUCCEEDED(rt->CreateGradientStopCollection(pStops, 2, pgsc.Put())) &&
+                SUCCEEDED(rt->CreateRadialGradientBrush(
+                    D2D1::RadialGradientBrushProperties(D2D1::Point2F(pcx, pcy), D2D1::Point2F(0, 0),
+                                                        (panRc.right - panRc.left) * 0.55f, (panRc.bottom - panRc.top) * 0.65f),
+                    pgsc.Get(), pgrad.Put()))) {
+                rt->FillRectangle(panRc, pgrad.Get());
+            }
+
+            float eSz = 38.0f * ps;
+            DrawVeilEmblem(rt, engine_, D2D1::RectF(pcx - eSz * 0.5f, pcy - 44.0f * ps,
+                                                    pcx + eSz * 0.5f, pcy - 44.0f * ps + eSz), 1.0f * ps);
+
+            auto pTitleFmt = engine_.CreateTextFormat(13.0f * ps, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+            auto pSubFmt   = engine_.CreateTextFormat(9.8f * ps, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_CENTER);
+            const std::wstring pt = L"SCREEN PROTECTED";
+            const std::wstring psb = L"Press Esc or hotkey to resume stream";
+            if (pTitleFmt && txtPriBr) {
+                rt->DrawTextW(pt.c_str(), static_cast<UINT32>(pt.size()), pTitleFmt.Get(),
+                              D2D1::RectF(panRc.left + 8.0f * ps, pcy + 2.0f * ps, panRc.right - 8.0f * ps, pcy + 24.0f * ps),
+                              txtPriBr.Get());
+            }
+            if (pSubFmt && txtMutBr) {
+                rt->DrawTextW(psb.c_str(), static_cast<UINT32>(psb.size()), pSubFmt.Get(),
+                              D2D1::RectF(panRc.left + 8.0f * ps, pcy + 24.0f * ps, panRc.right - 8.0f * ps, pcy + 44.0f * ps),
+                              txtMutBr.Get());
+            }
+        }
+        DrawGlassCard(rt, engine_, panRc, 10.0f * ps, 0x00000000, 0x55F43F5E, 1.1f * ps);
+    }
+
+    // 6. Bottom Classic Modern Architectural Specification Strip
+    {
+        const float stripTop = 796.0f * ps;
+        const float stripBot = 864.0f * ps;
+        if (hairBr) {
+            rt->DrawLine(D2D1::Point2F(padX, stripTop), D2D1::Point2F(fw - padX, stripTop), hairBr.Get(), 1.0f);
+        }
+        auto accentDash = engine_.GetSolidBrush(rt, 0x99D8C29B);
+        if (accentDash) {
+            rt->DrawLine(D2D1::Point2F(padX, stripTop), D2D1::Point2F(padX + 74.0f * ps, stripTop), accentDash.Get(), 1.8f * ps);
+        }
+
+        struct Pillar {
+            const wchar_t* num;
+            const wchar_t* head;
+            const wchar_t* desc;
+        };
+        const Pillar pillars[4] = {
+            {L"01", L"CAPTURE STEALTH",     L"WDA_EXCLUDEFROMCAPTURE Studio & Pill"},
+            {L"02", L"4 DIRECT2D STYLES",   L"Frosted \u00B7 Obsidian \u00B7 Hatch \u00B7 Minimal"},
+            {L"03", L"MONITOR-HZ VSYNC",    L"DwmFlush 60\u2013360+ Hz \u00B7 0% Idle CPU"},
+            {L"04", L"FAIL-SAFE RECOVERY",  L"Auto Desktop Icon Restore & Atomic JSON"}
+        };
+
+        auto numFmt  = makeSerifFmt(18.0f * ps, DWRITE_FONT_WEIGHT_BOLD);
+        auto headFmt = engine_.CreateTextFormat(10.5f * ps, DWRITE_FONT_WEIGHT_BOLD);
+        auto descFmt = engine_.CreateTextFormat(11.0f * ps, DWRITE_FONT_WEIGHT_REGULAR);
+        const float totalW = fw - padX * 2.0f;
+        const float segW = totalW / 4.0f;
+
+        for (int i = 0; i < 4; ++i) {
+            float sx = padX + static_cast<float>(i) * segW;
+            if (i > 0 && hairBr) {
+                rt->DrawLine(D2D1::Point2F(sx, stripTop + 14.0f * ps),
+                             D2D1::Point2F(sx, stripBot - 8.0f * ps), hairBr.Get(), 1.0f);
+            }
+            float tx = sx + (i == 0 ? 0.0f : 20.0f * ps);
+            if (numFmt && goldBr) {
+                rt->DrawTextW(pillars[i].num, static_cast<UINT32>(std::wcslen(pillars[i].num)), numFmt.Get(),
+                              D2D1::RectF(tx, stripTop + 14.0f * ps, tx + 34.0f * ps, stripBot - 8.0f * ps), goldBr.Get());
+            }
+            if (headFmt && txtPriBr) {
+                rt->DrawTextW(pillars[i].head, static_cast<UINT32>(std::wcslen(pillars[i].head)), headFmt.Get(),
+                              D2D1::RectF(tx + 36.0f * ps, stripTop + 16.0f * ps, sx + segW - 12.0f * ps, stripTop + 34.0f * ps),
+                              txtPriBr.Get());
+            }
+            if (descFmt && txtMutBr) {
+                rt->DrawTextW(pillars[i].desc, static_cast<UINT32>(std::wcslen(pillars[i].desc)), descFmt.Get(),
+                              D2D1::RectF(tx + 36.0f * ps, stripTop + 34.0f * ps, sx + segW - 12.0f * ps, stripBot - 6.0f * ps),
+                              txtMutBr.Get());
+            }
+        }
+    }
+
+    (void)colW;
+    if (!posterSurf.EndDrawOnly() || !posterSurf.PixelData()) return false;
+    return engine_.SaveBgraToPng(pngPath, width, height, posterSurf.PixelData());
 }
 
 // ============================================================================

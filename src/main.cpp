@@ -94,14 +94,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         if (!engine.Initialize()) return 1;
         veil::VeilConfig cfg = veil::CreateDefaultConfig();
         cfg.tourCompleted = true;
-        cfg.language = "tr";
+        cfg.language = "en";
+        for (auto& p : cfg.profiles) {
+            if (p.id == "coding") p.name = "Coding";
+            else if (p.id == "meeting") p.name = "Meeting";
+            else if (p.id == "obs") p.name = "OBS / Stream";
+            p.style.customLabel.clear();
+        }
+        cfg.ActiveProfile().style.opacity = 0.88f;
         veil::OverlayManager overlays(engine);
         veil::WindowTracker tracker;
         veil::HotkeyManager hotkeys;
         veil::FloatingPill pill(engine);
         veil::TrayIcon tray;
         veil::MainWindow mw(engine, cfg, overlays, tracker, hotkeys, pill, tray);
-        bool ok = mw.RenderPreviewToPng(cli.renderPreviewPath, 1140, 720);
+        bool ok = mw.RenderPreviewToPng(cli.renderPreviewPath, 1440, 900);
         std::printf("[VEIL] RenderPreview -> %s\n", ok ? "OK" : "FAILED");
         std::fflush(stdout);
         return ok ? 0 : 1;

@@ -51,6 +51,8 @@ private:
     void ComputeDimensions(int& outW, int& outH) const;
     void Render();
     int HitTestButton(float x, float y) const;
+    void EnsureAnimRunning();
+    void StepAnim();
 
     D2DEngine& engine_;
     LayeredSurface surface_;
@@ -67,6 +69,12 @@ private:
     bool presentationActive_ = false;
 
     int hoverBtn_ = 0; // 1=StudioBadge, 2=Panic, 3=Present, 4=Region, 5=Pick
+    float btnHover_[5] = {};
+    float panicAnim_ = 0.0f;
+    float presentAnim_ = 0.0f;
+    bool animRunning_ = false;
+    LARGE_INTEGER lastTick_ = {};
+    LARGE_INTEGER perfFreq_ = {};
     bool dragging_ = false;
     bool movedDuringDrag_ = false;
     POINT dragStartCursor_ = {};

@@ -204,8 +204,8 @@ bool LayeredSurface::EndDrawOnly() {
     return SUCCEEDED(hr);
 }
 
-bool LayeredSurface::EndDrawAndPresent(HWND hwnd, int screenX, int screenY, BYTE masterAlpha) {
-    if (!EndDrawOnly()) return false;
+bool LayeredSurface::PresentOnly(HWND hwnd, int screenX, int screenY, BYTE masterAlpha) const {
+    if (!memDc_ || width_ <= 0 || height_ <= 0) return false;
     if (!hwnd || !::IsWindow(hwnd)) return false;
 
     POINT ptDst = {screenX, screenY};
@@ -221,6 +221,11 @@ bool LayeredSurface::EndDrawAndPresent(HWND hwnd, int screenX, int screenY, BYTE
         hwnd, screenDc, &ptDst, &sz, memDc_.Get(), &ptSrc, 0, &blend, ULW_ALPHA);
     ::ReleaseDC(nullptr, screenDc);
     return ok != FALSE;
+}
+
+bool LayeredSurface::EndDrawAndPresent(HWND hwnd, int screenX, int screenY, BYTE masterAlpha) {
+    if (!EndDrawOnly()) return false;
+    return PresentOnly(hwnd, screenX, screenY, masterAlpha);
 }
 
 // ============================================================================
@@ -881,22 +886,26 @@ void DrawPillButton(
     bool active,
     uint32_t accentArgb,
     bool filledPrimary,
-    float fontDip) {
+    float fontDip,
+    float hoverBlend) {
     if (!rt) return;
     float radius = std::min(8.0f * scale, (rect.bottom - rect.top) * 0.5f);
+    float hb = (hoverBlend >= 0.0f) ? std::clamp(hoverBlend, 0.0f, 1.0f) : (hovered ? 1.0f : 0.0f);
 
     uint32_t fill = palette::kBgCard;
     uint32_t border = palette::kBorderSubtle;
     uint32_t textCol = palette::kTextPrimary;
 
     if (filledPrimary || active) {
-        uint8_t a = hovered ? 0xEE : (active ? 0xD8 : 0xC8);
+        uint8_t baseA = active ? 0xD8 : 0xC8;
+        uint8_t a = static_cast<uint8_t>(std::lround(LerpFloat(static_cast<float>(baseA), 242.0f, hb)));
         fill = (accentArgb & 0x00FFFFFFu) | (static_cast<uint32_t>(a) << 24);
         border = (accentArgb & 0x00FFFFFFu) | 0xFF000000u;
         textCol = 0xFFFFFFFF;
-    } else if (hovered) {
-        fill = palette::kBgCardHover;
-        border = (accentArgb & 0x00FFFFFFu) | 0x80000000u;
+    } else if (hb > 0.001f) {
+        fill = LerpArgb(palette::kBgCard, palette::kBgCardHover, hb);
+        uint32_t hoverBorder = (accentArgb & 0x00FFFFFFu) | 0x88000000u;
+        border = LerpArgb(palette::kBorderSubtle, hoverBorder, hb);
     }
 
     DrawGlassCard(rt, rect, radius, fill, border, 1.0f);
@@ -916,16 +925,20 @@ void DrawToggleSwitch(
     D2D1_RECT_F rect,
     bool on,
     bool hovered,
-    uint32_t activeArgb) {
+    uint32_t activeArgb,
+    float animPos) {
     if (!rt) return;
     float h = rect.bottom - rect.top;
     float r = h * 0.5f;
-    uint32_t trackCol = on ? activeArgb : (hovered ? 0xFF2B354C : 0xFF21293B);
-    DrawGlassCard(rt, rect, r, trackCol, on ? 0x55FFFFFF : palette::kBorderSubtle, 1.0f);
+    float pos = (animPos >= 0.0f) ? std::clamp(animPos, 0.0f, 1.0f) : (on ? 1.0f : 0.0f);
+    uint32_t offTrack = hovered ? 0xFF2B354C : 0xFF21293B;
+    uint32_t trackCol = LerpArgb(offTrack, activeArgb, pos);
+    uint32_t rimCol = LerpArgb(palette::kBorderSubtle, 0x55FFFFFF, pos);
+    DrawGlassCard(rt, rect, r, trackCol, rimCol, 1.0f);
 
     float pad = std::max(2.0f, h * 0.14f);
     float knobR = r - pad;
-    float cx = on ? (rect.right - r) : (rect.left + r);
+    float cx = LerpFloat(rect.left + r, rect.right - r, pos);
     float cy = (rect.top + rect.bottom) * 0.5f;
 
     ComPtr<ID2D1SolidColorBrush> knob;

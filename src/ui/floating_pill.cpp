@@ -7,6 +7,7 @@ namespace veil {
 namespace {
 
 constexpr const wchar_t* kClsFloatingPill = L"VEIL_FloatingPill";
+constexpr UINT_PTR kTimerPillAnim = 911;
 
 bool PtIn(D2D1_RECT_F r, float x, float y) noexcept {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
@@ -14,7 +15,10 @@ bool PtIn(D2D1_RECT_F r, float x, float y) noexcept {
 
 } // namespace
 
-FloatingPill::FloatingPill(D2DEngine& engine) : engine_(engine) {}
+FloatingPill::FloatingPill(D2DEngine& engine) : engine_(engine) {
+    ::QueryPerformanceFrequency(&perfFreq_);
+    ::QueryPerformanceCounter(&lastTick_);
+}
 
 bool FloatingPill::Create(
     HINSTANCE hInst,
@@ -81,6 +85,8 @@ bool FloatingPill::Create(
 
 void FloatingPill::Destroy() {
     if (hwnd_) {
+        ::KillTimer(hwnd_, kTimerPillAnim);
+        animRunning_ = false;
         if (::IsWindow(hwnd_)) ::DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
@@ -123,7 +129,45 @@ void FloatingPill::UpdateStatus(int activeShieldCount, bool panicActive, bool de
     activeShields_ = activeShieldCount;
     panicActive_ = panicActive;
     presentationActive_ = desktopIconsHidden;
+    if (IsVisible()) {
+        EnsureAnimRunning();
+    } else {
+        panicAnim_ = panicActive_ ? 1.0f : 0.0f;
+        presentAnim_ = presentationActive_ ? 1.0f : 0.0f;
+    }
     Render();
+}
+
+void FloatingPill::EnsureAnimRunning() {
+    if (!hwnd_ || !::IsWindow(hwnd_) || animRunning_) return;
+    ::QueryPerformanceCounter(&lastTick_);
+    ::SetTimer(hwnd_, kTimerPillAnim, 16, nullptr);
+    animRunning_ = true;
+}
+
+void FloatingPill::StepAnim() {
+    LARGE_INTEGER now = {};
+    ::QueryPerformanceCounter(&now);
+    float dt = (perfFreq_.QuadPart > 0)
+        ? static_cast<float>(now.QuadPart - lastTick_.QuadPart) / static_cast<float>(perfFreq_.QuadPart)
+        : 0.016f;
+    lastTick_ = now;
+    dt = std::clamp(dt, 0.002f, 0.05f);
+
+    bool any = false;
+    for (int i = 0; i < 5; ++i) {
+        float target = (hoverBtn_ == (i + 1)) ? 1.0f : 0.0f;
+        if (SmoothToward(btnHover_[i], target, dt, 18.0f, 0.005f)) any = true;
+    }
+    if (SmoothToward(panicAnim_, panicActive_ ? 1.0f : 0.0f, dt, 18.0f, 0.005f)) any = true;
+    if (SmoothToward(presentAnim_, presentationActive_ ? 1.0f : 0.0f, dt, 18.0f, 0.005f)) any = true;
+
+    if (!any) {
+        if (hwnd_) ::KillTimer(hwnd_, kTimerPillAnim);
+        animRunning_ = false;
+    } else {
+        Render();
+    }
 }
 
 void FloatingPill::ComputeDimensions(int& outW, int& outH) const {
@@ -156,7 +200,7 @@ void FloatingPill::Render() {
 
     // Outer Noir Glass capsule
     D2D1_RECT_F outer = D2D1::RectF(1.0f, 1.0f, fw - 1.0f, fh - 1.0f);
-    uint32_t rimCol = panicActive_ ? palette::kDangerRose : 0x555EA8FF;
+    uint32_t rimCol = LerpArgb(0x555EA8FF, palette::kDangerRose, panicAnim_);
     DrawGlassCard(rt, outer, (fh - 2.0f) * 0.5f, 0xEE0B101A, rimCol, 1.35f);
 
     float padX = 8.0f * s;
@@ -168,7 +212,7 @@ void FloatingPill::Render() {
     float badgeW = 58.0f * s;
     rcBadge_ = D2D1::RectF(padX, btnY, padX + badgeW, btnY + btnH);
     DrawGlassCard(rt, rcBadge_, btnH * 0.5f,
-                  hoverBtn_ == 1 ? 0xFF1D273B : 0xFF131A28,
+                  LerpArgb(0xFF131A28, 0xFF1D273B, btnHover_[0]),
                   activeShields_ > 0 ? 0x885EA8FF : palette::kBorderSubtle, 1.0f);
 
     float embSz = 18.0f * s;
@@ -197,13 +241,13 @@ void FloatingPill::Render() {
     rcPick_    = D2D1::RectF(x, btnY, x + bW, btnY + btnH);
 
     DrawPillButton(rt, engine_, rcPanic_, Tr(lang_, StrId::PillPanic), s,
-                   hoverBtn_ == 2, panicActive_, palette::kDangerRose, panicActive_, 9.8f);
+                   hoverBtn_ == 2, panicActive_, palette::kDangerRose, panicActive_, 9.8f, btnHover_[1]);
     DrawPillButton(rt, engine_, rcPresent_, Tr(lang_, StrId::PillPresent), s,
-                   hoverBtn_ == 3, presentationActive_, palette::kSuccessGreen, presentationActive_, 9.8f);
+                   hoverBtn_ == 3, presentationActive_, palette::kSuccessGreen, presentationActive_, 9.8f, btnHover_[2]);
     DrawPillButton(rt, engine_, rcRegion_, Tr(lang_, StrId::PillRegion), s,
-                   hoverBtn_ == 4, false, palette::kAccentBlue, false, 9.8f);
+                   hoverBtn_ == 4, false, palette::kAccentBlue, false, 9.8f, btnHover_[3]);
     DrawPillButton(rt, engine_, rcPick_, Tr(lang_, StrId::PillPick), s,
-                   hoverBtn_ == 5, false, palette::kAccentViolet, false, 9.8f);
+                   hoverBtn_ == 5, false, palette::kAccentViolet, false, 9.8f, btnHover_[4]);
 
     surface_.EndDrawAndPresent(hwnd_, posX_, posY_, 255);
 }
@@ -220,6 +264,13 @@ LRESULT CALLBACK FloatingPill::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 
 LRESULT FloatingPill::HandleMsg(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_TIMER:
+            if (wp == kTimerPillAnim) {
+                StepAnim();
+                return 0;
+            }
+            break;
+
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
 
@@ -260,6 +311,7 @@ LRESULT FloatingPill::HandleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                 hoverBtn_ = hit;
                 TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd_, 0};
                 ::TrackMouseEvent(&tme);
+                EnsureAnimRunning();
                 Render();
             }
             return 0;
@@ -268,6 +320,7 @@ LRESULT FloatingPill::HandleMsg(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSELEAVE:
             if (hoverBtn_ != 0) {
                 hoverBtn_ = 0;
+                EnsureAnimRunning();
                 Render();
             }
             return 0;

@@ -12,6 +12,7 @@ constexpr const wchar_t* kClsConfirmDlg = L"VEIL_ConfirmDialog";
 constexpr const wchar_t* kClsColorDlg   = L"VEIL_HsvColorDialog";
 constexpr const wchar_t* kClsRuleDlg    = L"VEIL_RuleEditorDialog";
 constexpr UINT_PTR kCaretTimerId        = 701;
+constexpr UINT_PTR kModalAnimTimerId    = 702;
 
 bool PtInRectF(D2D1_RECT_F r, float x, float y) noexcept {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
@@ -79,8 +80,17 @@ struct ConfirmDlgState {
     bool done = false;
     bool accepted = false;
     int hoverBtn = 0; // 1=Cancel, 2=Confirm
+    float hoverAnim[2] = {};
+    bool animRunning = false;
     D2D1_RECT_F rcCancel = {};
     D2D1_RECT_F rcConfirm = {};
+
+    void EnsureAnim(HWND hwnd) {
+        if (!animRunning && hwnd) {
+            ::SetTimer(hwnd, kModalAnimTimerId, 16, nullptr);
+            animRunning = true;
+        }
+    }
 
     void Paint(HWND hwnd) {
         RECT cr = {};
@@ -128,8 +138,8 @@ struct ConfirmDlgState {
         rcConfirm = D2D1::RectF(fw - pad - btnW, btnY, fw - pad, btnY + btnH);
         rcCancel  = D2D1::RectF(rcConfirm.left - 10.0f * s - btnW, btnY, rcConfirm.left - 10.0f * s, btnY + btnH);
 
-        DrawPillButton(rt, *engine, rcCancel, Tr(lang, StrId::BtnCancel), s, hoverBtn == 1, false, palette::kAccentBlue, false, 12.0f);
-        DrawPillButton(rt, *engine, rcConfirm, Tr(lang, danger ? StrId::BtnDelete : StrId::BtnOk), s, hoverBtn == 2, true, accent, true, 12.0f);
+        DrawPillButton(rt, *engine, rcCancel, Tr(lang, StrId::BtnCancel), s, hoverBtn == 1, false, palette::kAccentBlue, false, 12.0f, hoverAnim[0]);
+        DrawPillButton(rt, *engine, rcConfirm, Tr(lang, danger ? StrId::BtnDelete : StrId::BtnOk), s, hoverBtn == 2, true, accent, true, 12.0f, hoverAnim[1]);
 
         canvas.EndDraw();
     }
@@ -156,12 +166,22 @@ LRESULT CALLBACK ConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ::EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_TIMER:
+            if (wp == kModalAnimTimerId) {
+                bool any = false;
+                if (SmoothToward(st->hoverAnim[0], st->hoverBtn == 1 ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
+                if (SmoothToward(st->hoverAnim[1], st->hoverBtn == 2 ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
+                if (!any) { ::KillTimer(hwnd, kModalAnimTimerId); st->animRunning = false; }
+                else ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
         case WM_MOUSEMOVE: {
             float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
             float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
             int prev = st->hoverBtn;
             st->hoverBtn = PtInRectF(st->rcCancel, x, y) ? 1 : (PtInRectF(st->rcConfirm, x, y) ? 2 : 0);
-            if (st->hoverBtn != prev) ::InvalidateRect(hwnd, nullptr, FALSE);
+            if (st->hoverBtn != prev) { st->EnsureAnim(hwnd); ::InvalidateRect(hwnd, nullptr, FALSE); }
             return 0;
         }
         case WM_LBUTTONDOWN: {
@@ -190,6 +210,8 @@ LRESULT CALLBACK ConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case WM_DESTROY:
+            ::KillTimer(hwnd, kModalAnimTimerId);
+            st->animRunning = false;
             st->canvas.Release();
             return 0;
         case WM_CLOSE:
@@ -226,8 +248,17 @@ struct ColorDlgState {
     bool caretVisible = true;
     int dragMode = 0; // 1=SV square, 2=Hue bar
     int hoverBtn = 0; // 1=Cancel, 2=OK
+    float hoverAnim[2] = {};
+    bool animRunning = false;
     bool done = false;
     bool accepted = false;
+
+    void EnsureAnim(HWND hwnd) {
+        if (!animRunning && hwnd) {
+            ::SetTimer(hwnd, kModalAnimTimerId, 16, nullptr);
+            animRunning = true;
+        }
+    }
 
     D2D1_RECT_F rcSv = {};
     D2D1_RECT_F rcHue = {};
@@ -383,8 +414,8 @@ struct ColorDlgState {
         rcOk     = D2D1::RectF(fw - pad - btnW, btnY, fw - pad, btnY + btnH);
         rcCancel = D2D1::RectF(rcOk.left - 10.0f * s - btnW, btnY, rcOk.left - 10.0f * s, btnY + btnH);
 
-        DrawPillButton(rt, *engine, rcCancel, Tr(lang, StrId::BtnCancel), s, hoverBtn == 1, false, palette::kAccentBlue, false, 12.0f);
-        DrawPillButton(rt, *engine, rcOk, Tr(lang, StrId::BtnOk), s, hoverBtn == 2, true, palette::kAccentBlue, true, 12.0f);
+        DrawPillButton(rt, *engine, rcCancel, Tr(lang, StrId::BtnCancel), s, hoverBtn == 1, false, palette::kAccentBlue, false, 12.0f, hoverAnim[0]);
+        DrawPillButton(rt, *engine, rcOk, Tr(lang, StrId::BtnOk), s, hoverBtn == 2, true, palette::kAccentBlue, true, 12.0f, hoverAnim[1]);
 
         if (!canvas.EndDraw()) {
             svBitmap.Reset();
@@ -422,6 +453,12 @@ LRESULT CALLBACK ColorDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == kCaretTimerId) {
                 st->caretVisible = !st->caretVisible;
                 if (st->hexInput.focused) ::InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == kModalAnimTimerId) {
+                bool any = false;
+                if (SmoothToward(st->hoverAnim[0], st->hoverBtn == 1 ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
+                if (SmoothToward(st->hoverAnim[1], st->hoverBtn == 2 ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
+                if (!any) { ::KillTimer(hwnd, kModalAnimTimerId); st->animRunning = false; }
+                else ::InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         case WM_PAINT: {
@@ -441,7 +478,7 @@ LRESULT CALLBACK ColorDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             int prev = st->hoverBtn;
             st->hoverBtn = PtInRectF(st->rcCancel, x, y) ? 1 : (PtInRectF(st->rcOk, x, y) ? 2 : 0);
-            if (st->hoverBtn != prev) ::InvalidateRect(hwnd, nullptr, FALSE);
+            if (st->hoverBtn != prev) { st->EnsureAnim(hwnd); ::InvalidateRect(hwnd, nullptr, FALSE); }
             return 0;
         }
         case WM_LBUTTONDOWN: {
@@ -518,6 +555,8 @@ LRESULT CALLBACK ColorDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_DESTROY:
             ::KillTimer(hwnd, kCaretTimerId);
+            ::KillTimer(hwnd, kModalAnimTimerId);
+            st->animRunning = false;
             st->svBitmap.Reset();
             st->hueBitmap.Reset();
             st->canvas.Release();
@@ -561,13 +600,24 @@ struct RuleDlgState {
     D2DTextBox procBox;
     D2DTextBox titleBox;
     bool ruleEnabled = true;
+    float toggleAnim = 1.0f;
     bool useDefaultStyle = true;
     VeilStyle styleOverride = VeilStyle::ObsidianVeil;
     bool validationError = false;
     bool caretVisible = true;
     int hoverId = 0; // 1=Cancel, 2=Save, 3=Toggle, 10..14=Style pills
+    float hoverBtnAnim[2] = {};
+    float hoverPillAnim[5] = {};
+    bool animRunning = false;
     bool done = false;
     bool accepted = false;
+
+    void EnsureAnim(HWND hwnd) {
+        if (!animRunning && hwnd) {
+            ::SetTimer(hwnd, kModalAnimTimerId, 16, nullptr);
+            animRunning = true;
+        }
+    }
 
     D2D1_RECT_F rcToggle = {};
     D2D1_RECT_F rcStylePills[5] = {};
@@ -654,7 +704,7 @@ struct RuleDlgState {
             rcStylePills[i] = D2D1::RectF(pad + i * (pillW + pillGap), y, pad + i * (pillW + pillGap) + pillW, y + 28.0f * s);
             bool active = (i == 0) ? useDefaultStyle : (!useDefaultStyle && static_cast<int>(styleOverride) == (i - 1));
             std::wstring pLbl = (lang == Lang::TR) ? shortStylesTr[i] : shortStylesEn[i];
-            DrawPillButton(rt, *engine, rcStylePills[i], pLbl, s, hoverId == (10 + i), active, palette::kAccentBlue, active, 10.2f);
+            DrawPillButton(rt, *engine, rcStylePills[i], pLbl, s, hoverId == (10 + i), active, palette::kAccentBlue, active, 10.2f, hoverPillAnim[i]);
         }
         y += 38.0f * s;
 
@@ -665,7 +715,7 @@ struct RuleDlgState {
                           D2D1::RectF(pad, y + 2.0f * s, fw - pad - 60.0f * s, y + 26.0f * s), titleBr.Get());
         }
         rcToggle = D2D1::RectF(fw - pad - 44.0f * s, y + 2.0f * s, fw - pad, y + 24.0f * s);
-        DrawToggleSwitch(rt, rcToggle, ruleEnabled, hoverId == 3, palette::kSuccessGreen);
+        DrawToggleSwitch(rt, rcToggle, ruleEnabled, hoverId == 3, palette::kSuccessGreen, toggleAnim);
 
         // Validation hint if user tries to save with empty process & title
         if (validationError) {
@@ -685,8 +735,8 @@ struct RuleDlgState {
         rcSave   = D2D1::RectF(fw - pad - btnW, btnY, fw - pad, btnY + btnH);
         rcCancel = D2D1::RectF(rcSave.left - 10.0f * s - btnW, btnY, rcSave.left - 10.0f * s, btnY + btnH);
 
-        DrawPillButton(rt, *engine, rcCancel, Tr(lang, StrId::BtnCancel), s, hoverId == 1, false, palette::kAccentBlue, false, 12.0f);
-        DrawPillButton(rt, *engine, rcSave, Tr(lang, StrId::BtnSave), s, hoverId == 2, true, palette::kAccentBlue, true, 12.0f);
+        DrawPillButton(rt, *engine, rcCancel, Tr(lang, StrId::BtnCancel), s, hoverId == 1, false, palette::kAccentBlue, false, 12.0f, hoverBtnAnim[0]);
+        DrawPillButton(rt, *engine, rcSave, Tr(lang, StrId::BtnSave), s, hoverId == 2, true, palette::kAccentBlue, true, 12.0f, hoverBtnAnim[1]);
 
         canvas.EndDraw();
     }
@@ -710,6 +760,16 @@ LRESULT CALLBACK RuleDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == kCaretTimerId) {
                 st->caretVisible = !st->caretVisible;
                 ::InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == kModalAnimTimerId) {
+                bool any = false;
+                if (SmoothToward(st->toggleAnim, st->ruleEnabled ? 1.0f : 0.0f, 0.016f, 22.0f, 0.004f)) any = true;
+                if (SmoothToward(st->hoverBtnAnim[0], st->hoverId == 1 ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
+                if (SmoothToward(st->hoverBtnAnim[1], st->hoverId == 2 ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
+                for (int i = 0; i < 5; ++i) {
+                    if (SmoothToward(st->hoverPillAnim[i], st->hoverId == (10 + i) ? 1.0f : 0.0f, 0.016f, 20.0f, 0.005f)) any = true;
+                }
+                if (!any) { ::KillTimer(hwnd, kModalAnimTimerId); st->animRunning = false; }
+                else ::InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         case WM_PAINT: {
@@ -732,7 +792,7 @@ LRESULT CALLBACK RuleDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (PtInRectF(st->rcStylePills[i], x, y)) { st->hoverId = 10 + i; break; }
                 }
             }
-            if (st->hoverId != prev) ::InvalidateRect(hwnd, nullptr, FALSE);
+            if (st->hoverId != prev) { st->EnsureAnim(hwnd); ::InvalidateRect(hwnd, nullptr, FALSE); }
             return 0;
         }
         case WM_LBUTTONDOWN: {
@@ -743,6 +803,7 @@ LRESULT CALLBACK RuleDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (st->titleBox.HitTest(x, y)) { st->FocusIndex(2); st->validationError = false; ::InvalidateRect(hwnd, nullptr, FALSE); }
             else if (PtInRectF(st->rcToggle, x, y)) {
                 st->ruleEnabled = !st->ruleEnabled;
+                st->EnsureAnim(hwnd);
                 ::InvalidateRect(hwnd, nullptr, FALSE);
             } else if (PtInRectF(st->rcCancel, x, y)) {
                 st->accepted = false;
@@ -835,6 +896,8 @@ LRESULT CALLBACK RuleDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_DESTROY:
             ::KillTimer(hwnd, kCaretTimerId);
+            ::KillTimer(hwnd, kModalAnimTimerId);
+            st->animRunning = false;
             st->canvas.Release();
             return 0;
         case WM_CLOSE:
@@ -977,6 +1040,7 @@ bool ShowRuleEditorDialog(
     state.titleBox.text = Utf8ToWide(inOutRule.titlePattern);
     state.titleBox.placeholder = L"*.env* / *Secret*";
     state.ruleEnabled = inOutRule.enabled;
+    state.toggleAnim = inOutRule.enabled ? 1.0f : 0.0f;
     state.useDefaultStyle = inOutRule.useDefaultStyle;
     state.styleOverride = inOutRule.styleOverride;
     state.FocusIndex(0);

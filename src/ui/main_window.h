@@ -12,6 +12,7 @@
 
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace veil {
@@ -65,6 +66,12 @@ private:
         int index = -1;
         std::string strArg;
         HWND hwndArg = nullptr;
+        uint64_t animKey = 0;
+    };
+
+    struct AnimTrack {
+        float val = 0.0f;
+        float target = 0.0f;
     };
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -84,6 +91,11 @@ private:
     void UpdateHover(float x, float y);
     void HandleSliderDrag(float x);
     void HandleHotkeyRecord(WPARAM vk);
+    void EnsureUiAnimRunning();
+    void StepUiAnimations();
+    float TrackHoverAnim(uint64_t key, bool hovered);
+    float TrackToggleAnim(uint64_t key, bool on);
+    static uint64_t MakeItemKey(int action, int index, const std::string& strArg = {}, HWND hwndArg = nullptr) noexcept;
     void SyncLanguageAndScale();
     void SyncTrayTooltip();
     void PersistConfig();
@@ -108,16 +120,39 @@ private:
     StudioTab activeTab_ = StudioTab::LiveShields;
     std::vector<WindowInfo> openWindows_;
     float scrollOffsetY_ = 0.0f;
+    float targetScrollY_ = 0.0f;
     float maxScrollY_ = 0.0f;
     float rulesScrollY_ = 0.0f;
+    float targetRulesScrollY_ = 0.0f;
     float maxRulesScrollY_ = 0.0f;
     float regionsScrollY_ = 0.0f;
+    float targetRegionsScrollY_ = 0.0f;
     float maxRegionsScrollY_ = 0.0f;
     D2D1_RECT_F rcWinListArea_ = {};
     D2D1_RECT_F rcRegListArea_ = {};
     D2D1_RECT_F rcRuleListArea_ = {};
     D2D1_RECT_F rcToastClose_ = {};
     bool mouseTracked_ = false;
+
+    // Subtle fluid animations
+    bool uiAnimRunning_ = false;
+    LARGE_INTEGER lastAnimTick_ = {};
+    LARGE_INTEGER perfFreq_ = {};
+    float animTabSlot_ = 0.0f;
+    float animTabAlpha_ = 1.0f;
+    float animTabSlideDip_ = 0.0f;
+    std::unordered_map<uint64_t, AnimTrack> hoverAnims_;
+    std::unordered_map<uint64_t, AnimTrack> toggleAnims_;
+    uint64_t hoveredAnimKey_ = 0;
+
+    // Spotlight tour smooth position interpolation
+    bool tourPosInit_ = false;
+    float animTourCx_ = 0.0f;
+    float animTourCy_ = 0.0f;
+    float animTourRx_ = 60.0f;
+    float animTourRy_ = 36.0f;
+    float animTourCardX_ = 0.0f;
+    float animTourCardY_ = 0.0f;
 
     // Interactive widget state
     std::vector<ClickItem> clickItems_;

@@ -546,6 +546,36 @@ inline uint32_t MakeArgb(uint8_t a, uint8_t r, uint8_t g, uint8_t b) noexcept {
            static_cast<uint32_t>(b);
 }
 
+inline float LerpFloat(float a, float b, float t) noexcept {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return a + (b - a) * t;
+}
+
+inline bool SmoothToward(float& value, float target, float dtSec, float speed = 18.0f, float eps = 0.002f) noexcept {
+    float diff = target - value;
+    if (std::fabs(diff) <= eps) {
+        bool changed = (value != target);
+        value = target;
+        return changed;
+    }
+    float alpha = 1.0f - std::exp(-speed * std::clamp(dtSec, 0.001f, 0.05f));
+    value += diff * alpha;
+    if (std::fabs(target - value) <= eps) {
+        value = target;
+    }
+    return true;
+}
+
+inline uint32_t LerpArgb(uint32_t c0, uint32_t c1, float t) noexcept {
+    t = std::clamp(t, 0.0f, 1.0f);
+    auto mix = [t](uint32_t shift, uint32_t a, uint32_t b) noexcept -> uint8_t {
+        float va = static_cast<float>((a >> shift) & 0xFFu);
+        float vb = static_cast<float>((b >> shift) & 0xFFu);
+        return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(va + (vb - va) * t)), 0, 255));
+    };
+    return MakeArgb(mix(24, c0, c1), mix(16, c0, c1), mix(8, c0, c1), mix(0, c0, c1));
+}
+
 inline D2D1_COLOR_F ArgbToD2D(uint32_t argb, float alphaMul = 1.0f) noexcept {
     float a = static_cast<float>((argb >> 24) & 0xFF) / 255.0f * alphaMul;
     float r = static_cast<float>((argb >> 16) & 0xFF) / 255.0f;

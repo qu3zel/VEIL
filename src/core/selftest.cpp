@@ -57,6 +57,16 @@ void TestUtf8AndColors(TestRunner& tr) {
     int dg = std::abs(static_cast<int>((col >> 8) & 0xFF) - static_cast<int>((backCol >> 8) & 0xFF));
     int db = std::abs(static_cast<int>(col & 0xFF) - static_cast<int>(backCol & 0xFF));
     tr.Check(hexOk && dr <= 1 && dg <= 1 && db <= 1, "Hex color & HSV <-> ARGB round-trip accuracy");
+
+    // Smooth animation easing & color interpolation convergence
+    float animV = 0.0f;
+    for (int step = 0; step < 60; ++step) {
+        SmoothToward(animV, 1.0f, 0.016f, 20.0f, 0.002f);
+    }
+    uint32_t midCol = LerpArgb(0xFF000000u, 0xFFFFFFFFu, 0.5f);
+    int midG = static_cast<int>((midCol >> 8) & 0xFFu);
+    tr.Check(std::fabs(animV - 1.0f) <= 0.002f && midG >= 127 && midG <= 128,
+             "Animation SmoothToward convergence & LerpArgb interpolation");
 }
 
 void TestJsonAndConfig(TestRunner& tr) {

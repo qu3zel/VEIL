@@ -4,7 +4,7 @@
   <img src="docs/preview.png" alt="VEIL Studio Noir Glass Preview" width="900">
 </p>
 
-**VEIL**, canlı ekran paylaşımı (Discord, OBS, Zoom, Teams), yayın ve sunumlar sırasında hassas pencereleri, özel ekran bölgelerini veya tüm monitörleri anında gizleyen **sıfır dış bağımlılıklı, tek taşınabilir `.exe` (~636 KB)** Windows gizlilik perdesi aracıdır.
+**VEIL**, canlı ekran paylaşımı (Discord, OBS, Zoom, Teams), yayın ve sunumlar sırasında hassas pencereleri, özel ekran bölgelerini veya tüm monitörleri anında gizleyen **sıfır dış bağımlılıklı, tek taşınabilir `.exe` (~650 KB)** Windows gizlilik perdesi aracıdır.
 
 Saf **C++17 + Win32 + Direct2D + DirectWrite + WIC + DWM** ile geliştirilmiştir — Electron, WebView2, Qt, .NET veya harici çalışma zamanı DLL'i gerektirmez.
 
@@ -51,7 +51,7 @@ Saf **C++17 + Win32 + Direct2D + DirectWrite + WIC + DWM** ile geliştirilmişti
 VEIL.exe                         # Normal başlatma (tek örnek mutex)
 VEIL.exe --minimized             # Sistem tepsisinde küçültülmüş başlat
 VEIL.exe --profile=obs           # Belirli profille başlat (coding / meeting / obs)
-VEIL.exe --selftest              # 16 maddelik otomatik doğrulama paketini çalıştır
+VEIL.exe --selftest              # 17 maddelik otomatik doğrulama paketini çalıştır
 VEIL.exe --smoke-test            # Canlı GUI + WDA_EXCLUDEFROMCAPTURE duman testi
 ```
 

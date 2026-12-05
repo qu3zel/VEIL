@@ -12,8 +12,10 @@ constexpr const wchar_t* kClsRegion = L"VEIL_RegionVeil";
 constexpr const wchar_t* kClsPanic  = L"VEIL_PanicVeil";
 constexpr const wchar_t* kClsSnip   = L"VEIL_RegionSnip";
 constexpr const wchar_t* kClsPicker = L"VEIL_WindowPicker";
+constexpr const wchar_t* kClsAnimHost = L"VEIL_OverlayAnimHost";
 
-constexpr UINT_PTR kPanicAnimTimerId = 901;
+constexpr UINT_PTR kPanicAnimTimerId   = 901;
+constexpr UINT_PTR kOverlayAnimTimerId = 902;
 constexpr float kPanicAnimDurationSec = 0.18f;
 
 constexpr UINT kCtxToggleClickThrough = 3001;
@@ -72,6 +74,7 @@ HWND FindTargetWindowAtPoint(POINT pt) {
 
 OverlayManager::OverlayManager(D2DEngine& engine) : engine_(engine) {
     ::QueryPerformanceFrequency(&perfFreq_);
+    ::QueryPerformanceCounter(&lastOverlayTick_);
 }
 
 OverlayManager::~OverlayManager() {
@@ -83,6 +86,11 @@ void OverlayManager::Initialize(HINSTANCE hInst, Lang lang, const StyleSettings&
     lang_ = lang;
     defaultStyle_ = defaultStyle;
     RegisterOverlayClasses();
+    if (!animHostHwnd_ && hInst_) {
+        animHostHwnd_ = ::CreateWindowExW(
+            0, kClsAnimHost, L"", 0, 0, 0, 0, 0,
+            HWND_MESSAGE, nullptr, hInst_, this);
+    }
 }
 
 void OverlayManager::RegisterOverlayClasses() {
@@ -97,15 +105,22 @@ void OverlayManager::RegisterOverlayClasses() {
         wc.lpszClassName = name;
         ::RegisterClassExW(&wc);
     };
-    reg(kClsShield, ShieldWndProc, IDC_ARROW);
-    reg(kClsRegion, RegionWndProc, IDC_SIZEALL);
-    reg(kClsPanic,  PanicWndProc,  IDC_ARROW);
-    reg(kClsSnip,   SnipWndProc,   IDC_CROSS);
-    reg(kClsPicker, PickerWndProc, IDC_CROSS);
+    reg(kClsShield,   ShieldWndProc,   IDC_ARROW);
+    reg(kClsRegion,   RegionWndProc,   IDC_SIZEALL);
+    reg(kClsPanic,    PanicWndProc,    IDC_ARROW);
+    reg(kClsSnip,     SnipWndProc,     IDC_CROSS);
+    reg(kClsPicker,   PickerWndProc,   IDC_CROSS);
+    reg(kClsAnimHost, AnimHostWndProc, IDC_ARROW);
     classesRegistered_ = true;
 }
 
 void OverlayManager::Shutdown() {
+    if (animHostHwnd_) {
+        ::KillTimer(animHostHwnd_, kOverlayAnimTimerId);
+        overlayAnimRunning_ = false;
+        if (::IsWindow(animHostHwnd_)) ::DestroyWindow(animHostHwnd_);
+        animHostHwnd_ = nullptr;
+    }
     CancelRegionSnip();
     CancelWindowPicker();
     SetPanicVeil(false);
@@ -155,6 +170,90 @@ void OverlayManager::NotifyChanged() {
     if (onStateChanged_) onStateChanged_();
 }
 
+BYTE OverlayManager::ComputeOverlayAlpha(float fadeAlpha) const noexcept {
+    float eff = std::clamp(fadeAlpha * peekMul_, 0.04f, 1.0f);
+    return static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(eff * 255.0f)), 10, 255));
+}
+
+void OverlayManager::EnsureOverlayAnimRunning() {
+    if (!animHostHwnd_ || !::IsWindow(animHostHwnd_) || overlayAnimRunning_) return;
+    ::QueryPerformanceCounter(&lastOverlayTick_);
+    ::SetTimer(animHostHwnd_, kOverlayAnimTimerId, 16, nullptr);
+    overlayAnimRunning_ = true;
+}
+
+void OverlayManager::StepOverlayAnimations() {
+    LARGE_INTEGER now = {};
+    ::QueryPerformanceCounter(&now);
+    float dt = (perfFreq_.QuadPart > 0)
+        ? static_cast<float>(now.QuadPart - lastOverlayTick_.QuadPart) / static_cast<float>(perfFreq_.QuadPart)
+        : 0.016f;
+    lastOverlayTick_ = now;
+    dt = std::clamp(dt, 0.002f, 0.05f);
+
+    bool any = false;
+    bool peekMoved = SmoothToward(peekMul_, targetPeekMul_, dt, 22.0f, 0.004f);
+    if (peekMoved) any = true;
+
+    for (auto& kv : shields_) {
+        auto& sw = *kv.second;
+        bool moved = SmoothToward(sw.fadeAlpha, 1.0f, dt, 20.0f, 0.005f);
+        if (moved || peekMoved) {
+            any = true;
+            if (sw.overlayHwnd && ::IsWindow(sw.overlayHwnd) && ::IsWindowVisible(sw.overlayHwnd)) {
+                sw.surface.PresentOnly(sw.overlayHwnd, sw.lastBounds.left, sw.lastBounds.top,
+                                       ComputeOverlayAlpha(sw.fadeAlpha));
+            }
+        }
+    }
+
+    for (auto& rw : regions_) {
+        bool moved = SmoothToward(rw->fadeAlpha, 1.0f, dt, 20.0f, 0.005f);
+        if (moved || peekMoved) {
+            any = true;
+            if (rw->hwnd && ::IsWindow(rw->hwnd)) {
+                rw->surface.PresentOnly(rw->hwnd, rw->data.bounds.left, rw->data.bounds.top,
+                                        ComputeOverlayAlpha(rw->fadeAlpha));
+            }
+        }
+    }
+
+    if (pickerHwnd_ && pickerHoverTarget_) {
+        float tl = static_cast<float>(pickerHoverRect_.left);
+        float tt = static_cast<float>(pickerHoverRect_.top);
+        float tr = static_cast<float>(pickerHoverRect_.right);
+        float tb = static_cast<float>(pickerHoverRect_.bottom);
+        bool pm = false;
+        if (SmoothToward(pickerAnimL_, tl, dt, 24.0f, 0.5f)) pm = true;
+        if (SmoothToward(pickerAnimT_, tt, dt, 24.0f, 0.5f)) pm = true;
+        if (SmoothToward(pickerAnimR_, tr, dt, 24.0f, 0.5f)) pm = true;
+        if (SmoothToward(pickerAnimB_, tb, dt, 24.0f, 0.5f)) pm = true;
+        if (pm) {
+            any = true;
+            RenderPickerOverlay();
+        }
+    }
+
+    if (!any) {
+        if (animHostHwnd_) ::KillTimer(animHostHwnd_, kOverlayAnimTimerId);
+        overlayAnimRunning_ = false;
+    }
+}
+
+LRESULT CALLBACK OverlayManager::AnimHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    auto* mgr = reinterpret_cast<OverlayManager*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (mgr && msg == WM_TIMER && wp == kOverlayAnimTimerId) {
+        mgr->StepOverlayAnimations();
+        return 0;
+    }
+    return ::DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 // ============================================================================
 // Window Shields (WDA_NONE — visible in OBS/Discord/Zoom)
 // ============================================================================
@@ -200,6 +299,7 @@ bool OverlayManager::AddWindowShield(HWND targetHwnd, const StyleSettings* overr
 
     SyncShieldPlacement(*raw);
     RenderShield(*raw);
+    EnsureOverlayAnimRunning();
     NotifyChanged();
     return true;
 }
@@ -405,10 +505,10 @@ void OverlayManager::RenderShield(ShieldWindow& sw) {
         : std::wstring(Tr(lang_, StrId::OverlayDefaultBadge));
 
     if (auto* rt = sw.surface.BeginDraw()) {
-        float peekMul = peekActive_ ? 0.10f : 1.0f;
         DrawVeilSurface(rt, engine_, D2D1::RectF(0, 0, static_cast<float>(w), static_cast<float>(h)),
-                        sw.style, badge, scale, peekMul, false, L"", false);
-        if (sw.surface.EndDrawAndPresent(sw.overlayHwnd, sw.lastBounds.left, sw.lastBounds.top, 255)) {
+                        sw.style, badge, scale, 1.0f, false, L"", false);
+        if (sw.surface.EndDrawAndPresent(sw.overlayHwnd, sw.lastBounds.left, sw.lastBounds.top,
+                                         ComputeOverlayAlpha(sw.fadeAlpha))) {
             sw.dirtyRender = false;
             sw.renderedW = w;
             sw.renderedH = h;
@@ -491,6 +591,7 @@ std::string OverlayManager::AddRegionVeil(const PinnedRegion& region) {
     RegionWindow* raw = rw.get();
     regions_.push_back(std::move(rw));
     RenderRegion(*raw);
+    EnsureOverlayAnimRunning();
     NotifyChanged();
     return id;
 }
@@ -616,15 +717,15 @@ void OverlayManager::RenderRegion(RegionWindow& rw) {
     if (badge.empty()) badge = Tr(lang_, StrId::OverlayDefaultBadge);
 
     if (auto* rt = rw.surface.BeginDraw()) {
-        float peekMul = peekActive_ ? 0.10f : 1.0f;
         DrawVeilSurface(
             rt, engine_,
             D2D1::RectF(0, 0, static_cast<float>(w), static_cast<float>(h)),
-            st, badge, scale, peekMul,
+            st, badge, scale, 1.0f,
             rw.data.clickThrough,
             Tr(lang_, StrId::OverlayClickThroughBadge),
             rw.hovered && !rw.data.clickThrough);
-        rw.surface.EndDrawAndPresent(rw.hwnd, rw.data.bounds.left, rw.data.bounds.top, 255);
+        rw.surface.EndDrawAndPresent(rw.hwnd, rw.data.bounds.left, rw.data.bounds.top,
+                                     ComputeOverlayAlpha(rw.fadeAlpha));
     }
 }
 
@@ -754,11 +855,8 @@ LRESULT OverlayManager::HandleRegionMsg(RegionWindow& rw, UINT msg, WPARAM wp, L
 void OverlayManager::SetPeekActive(bool active) {
     if (peekActive_ == active) return;
     peekActive_ = active;
-    for (auto& kv : shields_) {
-        kv.second->dirtyRender = true;
-        RenderShield(*kv.second);
-    }
-    for (auto& rw : regions_) RenderRegion(*rw);
+    targetPeekMul_ = active ? 0.10f : 1.0f;
+    EnsureOverlayAnimRunning();
 }
 
 // ============================================================================
@@ -1133,6 +1231,7 @@ void OverlayManager::StartWindowPicker(WindowPickedCallback onPicked) {
     pickerVirtualRect_ = GetVirtualScreenRect();
     pickerHoverTarget_ = nullptr;
     pickerHoverRect_ = {};
+    pickerAnimInit_ = false;
     pickerHoverLabel_.clear();
 
     int w = static_cast<int>(pickerVirtualRect_.right - pickerVirtualRect_.left);
@@ -1181,10 +1280,10 @@ void OverlayManager::RenderPickerOverlay() {
 
         if (pickerHoverTarget_) {
             D2D1_RECT_F hr = D2D1::RectF(
-                static_cast<float>(pickerHoverRect_.left - pickerVirtualRect_.left),
-                static_cast<float>(pickerHoverRect_.top - pickerVirtualRect_.top),
-                static_cast<float>(pickerHoverRect_.right - pickerVirtualRect_.left),
-                static_cast<float>(pickerHoverRect_.bottom - pickerVirtualRect_.top));
+                pickerAnimL_ - static_cast<float>(pickerVirtualRect_.left),
+                pickerAnimT_ - static_cast<float>(pickerVirtualRect_.top),
+                pickerAnimR_ - static_cast<float>(pickerVirtualRect_.left),
+                pickerAnimB_ - static_cast<float>(pickerVirtualRect_.top));
 
             ComPtr<ID2D1SolidColorBrush> fillBr, rimBr;
             rt->CreateSolidColorBrush(ArgbToD2D(0x285EA8FF), fillBr.Put());
@@ -1271,11 +1370,21 @@ LRESULT OverlayManager::HandlePickerMsg(UINT msg, WPARAM wp, LPARAM lp) {
                     WindowInfo info;
                     WindowTracker::QueryWindowInfo(hit, info);
                     pickerHoverRect_ = info.bounds;
+                    if (!pickerAnimInit_) {
+                        pickerAnimL_ = static_cast<float>(info.bounds.left);
+                        pickerAnimT_ = static_cast<float>(info.bounds.top);
+                        pickerAnimR_ = static_cast<float>(info.bounds.right);
+                        pickerAnimB_ = static_cast<float>(info.bounds.bottom);
+                        pickerAnimInit_ = true;
+                    } else {
+                        EnsureOverlayAnimRunning();
+                    }
                     pickerHoverLabel_ = info.processNameW.empty()
                         ? info.titleW
                         : (info.processNameW + L"  —  " + info.titleW);
                 } else {
                     pickerHoverRect_ = {};
+                    pickerAnimInit_ = false;
                     pickerHoverLabel_.clear();
                 }
                 RenderPickerOverlay();

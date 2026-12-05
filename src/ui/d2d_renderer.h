@@ -75,6 +75,7 @@ public:
 
     ID2D1DCRenderTarget* BeginDraw();
     bool EndDrawAndPresent(HWND hwnd, int screenX, int screenY, BYTE masterAlpha = 255);
+    bool PresentOnly(HWND hwnd, int screenX, int screenY, BYTE masterAlpha = 255) const;
     bool EndDrawOnly();
 
     int Width() const noexcept { return width_; }
@@ -185,14 +186,16 @@ void DrawPillButton(
     bool active,
     uint32_t accentArgb = palette::kAccentBlue,
     bool filledPrimary = false,
-    float fontDip = 12.0f);
+    float fontDip = 12.0f,
+    float hoverBlend = -1.0f);
 
 void DrawToggleSwitch(
     ID2D1RenderTarget* rt,
     D2D1_RECT_F rect,
     bool on,
     bool hovered,
-    uint32_t activeArgb = palette::kAccentBlue);
+    uint32_t activeArgb = palette::kAccentBlue,
+    float animPos = -1.0f);
 
 void DrawSliderBar(
     ID2D1RenderTarget* rt,

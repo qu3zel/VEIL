@@ -104,6 +104,7 @@ private:
         int renderedW = 0;
         int renderedH = 0;
         UINT renderedDpi = 0;
+        float fadeAlpha = 0.15f;
         std::wstring title;
         std::wstring processName;
         RECT lastBounds = {};
@@ -113,6 +114,7 @@ private:
         PinnedRegion data;
         HWND hwnd = nullptr;
         LayeredSurface surface;
+        float fadeAlpha = 0.15f;
         bool hovered = false;
         bool dragging = false;
         int resizeEdge = 0; // bitmask: 1=L, 2=R, 4=T, 8=B
@@ -128,6 +130,9 @@ private:
     };
 
     void RegisterOverlayClasses();
+    void EnsureOverlayAnimRunning();
+    void StepOverlayAnimations();
+    BYTE ComputeOverlayAlpha(float fadeAlpha) const noexcept;
     void RenderShield(ShieldWindow& sw);
     void SyncShieldPlacement(ShieldWindow& sw);
     void RenderRegion(RegionWindow& rw);
@@ -137,6 +142,7 @@ private:
     void RenderPickerOverlay();
     void NotifyChanged();
 
+    static LRESULT CALLBACK AnimHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK ShieldWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK RegionWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK PanicWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -153,6 +159,11 @@ private:
     StyleSettings defaultStyle_;
     bool classesRegistered_ = false;
     bool peekActive_ = false;
+    float peekMul_ = 1.0f;
+    float targetPeekMul_ = 1.0f;
+    HWND animHostHwnd_ = nullptr;
+    bool overlayAnimRunning_ = false;
+    LARGE_INTEGER lastOverlayTick_ = {};
     StateChangedCallback onStateChanged_;
 
     std::unordered_map<HWND, std::unique_ptr<ShieldWindow>> shields_;
@@ -182,6 +193,11 @@ private:
     RECT pickerVirtualRect_ = {};
     HWND pickerHoverTarget_ = nullptr;
     RECT pickerHoverRect_ = {};
+    bool pickerAnimInit_ = false;
+    float pickerAnimL_ = 0.0f;
+    float pickerAnimT_ = 0.0f;
+    float pickerAnimR_ = 0.0f;
+    float pickerAnimB_ = 0.0f;
     std::wstring pickerHoverLabel_;
     WindowPickedCallback onWindowPicked_;
 };

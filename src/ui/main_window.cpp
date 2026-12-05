@@ -1,0 +1,2144 @@
+#include "ui/main_window.h"
+#include "ui/themed_dialogs.h"
+
+#include <cmath>
+#include <cstdio>
+
+namespace veil {
+
+namespace {
+
+constexpr const wchar_t* kClsMainWindow = L"VEIL_StudioMainWindow";
+constexpr UINT_PTR kTimerCaret          = 101;
+constexpr UINT_PTR kTimerTourAnim       = 102;
+constexpr UINT_PTR kTimerPeekPoll       = 103;
+
+enum ClickAction {
+    kActNone = 0,
+    kActLangAuto,
+    kActLangTr,
+    kActLangEn,
+    kActScaleDown,
+    kActScaleReset,
+    kActScaleUp,
+    kActStartTour,
+    kActWinMin,
+    kActWinMax,
+    kActWinClose,
+    kActSelectTab,
+    // Live Shields tab
+    kActPickWindow,
+    kActDrawRegion,
+    kActTogglePanic,
+    kActClearAll,
+    kActRefreshWindows,
+    kActToggleWindowShield,
+    kActToggleRegionClickThrough,
+    kActCycleRegionStyle,
+    kActDeleteRegion,
+    // Rules & Profiles tab
+    kActSelectProfile,
+    kActToggleAutoApply,
+    kActAddRule,
+    kActToggleRuleEnabled,
+    kActEditRule,
+    kActDeleteRule,
+    // Appearance tab
+    kActSelectStyle,
+    kActPickPrimaryColor,
+    kActPickAccentColor,
+    kActToggleShowBadge,
+    // Shortcuts & Presentation tab
+    kActRecordHotkey,
+    kActResetHotkeys,
+    kActToggleDesktopIcons,
+    kActToggleFloatingPill,
+    kActToggleExcludeCapture,
+    kActToggleStartMinimized,
+    kActDismissToast
+};
+
+bool PtInRectF(D2D1_RECT_F r, float x, float y) noexcept {
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+StrId StyleNameId(VeilStyle st) noexcept {
+    switch (st) {
+        case VeilStyle::FrostedAcrylic:    return StrId::StyleFrosted;
+        case VeilStyle::ObsidianVeil:      return StrId::StyleObsidian;
+        case VeilStyle::DiagonalHatchGrid: return StrId::StyleHatch;
+        case VeilStyle::MinimalSolid:      return StrId::StyleMinimal;
+    }
+    return StrId::StyleObsidian;
+}
+
+} // namespace
+
+MainWindow::MainWindow(
+    D2DEngine& engine,
+    VeilConfig& config,
+    OverlayManager& overlays,
+    WindowTracker& tracker,
+    HotkeyManager& hotkeys,
+    FloatingPill& pill,
+    TrayIcon& tray)
+    : engine_(engine),
+      config_(config),
+      overlays_(overlays),
+      tracker_(tracker),
+      hotkeys_(hotkeys),
+      pill_(pill),
+      tray_(tray) {}
+
+bool MainWindow::Create(HINSTANCE hInst, bool startMinimized, bool recoveredIconsNotice) {
+    hInst_ = hInst;
+    msgTaskbarCreated_ = ::RegisterWindowMessageW(L"TaskbarCreated");
+    msgActivateExisting_ = ::RegisterWindowMessageW(L"VEIL_ActivateExistingInstance");
+
+    WNDCLASSEXW wc = {};
+    if (!::GetClassInfoExW(hInst_, kClsMainWindow, &wc)) {
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+        wc.lpfnWndProc = WndProc;
+        wc.hInstance = hInst_;
+        wc.hIcon = static_cast<HICON>(::LoadImageW(hInst_, MAKEINTRESOURCEW(kIconResId), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+        wc.hIconSm = static_cast<HICON>(::LoadImageW(hInst_, MAKEINTRESOURCEW(kIconResId), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+        wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kClsMainWindow;
+        ::RegisterClassExW(&wc);
+    }
+
+    dpi_ = GetSystemDpiSafe();
+    float s = CurrentScale();
+    int w = static_cast<int>(std::lround(1020.0f * s));
+    int h = static_cast<int>(std::lround(680.0f * s));
+
+    auto monitors = EnumerateMonitors();
+    RECT work = monitors.front().workArea;
+    for (const auto& m : monitors) {
+        if (m.isPrimary) {
+            work = m.workArea;
+            dpi_ = m.dpi;
+            break;
+        }
+    }
+    s = CurrentScale();
+    w = std::min(static_cast<int>(work.right - work.left) - 40, static_cast<int>(std::lround(1020.0f * s)));
+    h = std::min(static_cast<int>(work.bottom - work.top) - 40, static_cast<int>(std::lround(680.0f * s)));
+    int x = work.left + ((work.right - work.left) - w) / 2;
+    int y = work.top + ((work.bottom - work.top) - h) / 2;
+
+    hwnd_ = ::CreateWindowExW(
+        WS_EX_APPWINDOW,
+        kClsMainWindow,
+        L"VEIL",
+        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        x, y, w, h,
+        nullptr, nullptr, hInst_, this);
+    if (!hwnd_) return false;
+
+    ApplyDwmFramelessStyle(hwnd_, true, RGB(48, 66, 98));
+    SetWindowCaptureExclusion(hwnd_, config_.excludeFromCapture);
+
+    customLabelBox_.text = Utf8ToWide(config_.ActiveProfile().style.customLabel);
+    customLabelBox_.maxLength = 42;
+    if (recoveredIconsNotice) {
+        statusNotice_ = Tr(CurrentLang(), StrId::RecoveredDesktopNotice);
+    }
+
+    // Wire subsystems
+    hotkeys_.AttachWindow(hwnd_);
+    hotkeys_.ApplyConfig(config_.hotkeys);
+
+    overlays_.Initialize(hInst_, CurrentLang(), config_.ActiveProfile().style);
+    overlays_.SetOnStateChanged([this]() {
+        pill_.UpdateStatus(overlays_.TotalActiveCount(), overlays_.IsPanicActive(), config_.desktopIconsHidden);
+        SyncTrayTooltip();
+        if (hwnd_ && ::IsWindow(hwnd_)) ::InvalidateRect(hwnd_, nullptr, FALSE);
+    });
+    overlays_.LoadProfileRegions(config_.ActiveProfile());
+
+    tracker_.StartHooks([this](const WindowEvent& ev) {
+        overlays_.OnWindowEvent(ev, config_.ActiveProfile(), config_.autoApplyRules);
+    });
+    overlays_.SyncAutoRules(config_.ActiveProfile(), config_.autoApplyRules);
+
+    FloatingPillCallbacks pillCb;
+    pillCb.onOpenStudio = [this]() { ShowAndFocus(); };
+    pillCb.onTogglePanic = [this]() { overlays_.TogglePanicVeil(); };
+    pillCb.onTogglePresentation = [this]() { ToggleDesktopIconsPresentation(); };
+    pillCb.onStartRegionSnip = [this]() {
+        overlays_.StartRegionSnip([this](const PinnedRegion&) {
+            overlays_.SyncRegionsToProfile(config_.ActiveProfile());
+            PersistConfig();
+            if (hwnd_) ::InvalidateRect(hwnd_, nullptr, FALSE);
+        });
+    };
+    pillCb.onStartWindowPicker = [this]() {
+        overlays_.StartWindowPicker([this](HWND) {
+            RefreshOpenWindows();
+            if (hwnd_) ::InvalidateRect(hwnd_, nullptr, FALSE);
+        });
+    };
+    pillCb.onPositionChanged = [this](int px, int py) {
+        config_.floatingPillX = px;
+        config_.floatingPillY = py;
+        PersistConfig();
+    };
+    pill_.Create(hInst_, CurrentLang(), config_.uiScalePercent, config_.excludeFromCapture,
+                 config_.floatingPillX, config_.floatingPillY, std::move(pillCb));
+    pill_.UpdateStatus(overlays_.TotalActiveCount(), overlays_.IsPanicActive(), config_.desktopIconsHidden);
+    pill_.SetVisible(config_.floatingPillVisible);
+
+    TrayCallbacks trayCb;
+    trayCb.onOpenStudio = [this]() { ShowAndFocus(); };
+    trayCb.onTogglePanic = [this]() { overlays_.TogglePanicVeil(); };
+    trayCb.onStartRegionSnip = [this]() {
+        overlays_.StartRegionSnip([this](const PinnedRegion&) {
+            overlays_.SyncRegionsToProfile(config_.ActiveProfile());
+            PersistConfig();
+        });
+    };
+    trayCb.onStartWindowPicker = [this]() {
+        overlays_.StartWindowPicker([this](HWND) { RefreshOpenWindows(); });
+    };
+    trayCb.onTogglePresentation = [this]() { ToggleDesktopIconsPresentation(); };
+    trayCb.onToggleFloatingPill = [this]() { ToggleFloatingPill(); };
+    trayCb.onSelectProfile = [this](const std::string& pid) { ApplyProfileChange(pid); };
+    trayCb.onQuit = [this]() { RequestQuit(); };
+    tray_.Create(hwnd_, hInst_, std::move(trayCb));
+    SyncTrayTooltip();
+
+    RefreshOpenWindows();
+
+    ::SetTimer(hwnd_, kTimerCaret, 530, nullptr);
+    ::SetTimer(hwnd_, kTimerPeekPoll, 45, nullptr);
+
+    if (!startMinimized && !config_.startMinimized) {
+        ::ShowWindow(hwnd_, SW_SHOW);
+        ::UpdateWindow(hwnd_);
+        if (!config_.tourCompleted) {
+            StartSpotlightTour();
+        }
+    }
+
+    return true;
+}
+
+void MainWindow::Destroy() {
+    if (hwnd_) {
+        ::KillTimer(hwnd_, kTimerCaret);
+        ::KillTimer(hwnd_, kTimerTourAnim);
+        ::KillTimer(hwnd_, kTimerPeekPoll);
+        hotkeys_.UnregisterAll();
+        tracker_.StopHooks();
+        tray_.Remove();
+        pill_.Destroy();
+        overlays_.Shutdown();
+        canvas_.Release();
+        if (::IsWindow(hwnd_)) {
+            ::DestroyWindow(hwnd_);
+        }
+        hwnd_ = nullptr;
+    }
+}
+
+void MainWindow::ShowAndFocus() {
+    if (!hwnd_ || !::IsWindow(hwnd_)) return;
+    if (::IsIconic(hwnd_)) ::ShowWindow(hwnd_, SW_RESTORE);
+    else ::ShowWindow(hwnd_, SW_SHOW);
+    ::SetForegroundWindow(hwnd_);
+    RefreshOpenWindows();
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::HideToTray() {
+    if (hwnd_ && ::IsWindow(hwnd_)) {
+        ::ShowWindow(hwnd_, SW_HIDE);
+    }
+}
+
+void MainWindow::RequestQuit() {
+    quitting_ = true;
+    if (config_.desktopIconsHidden) {
+        SetDesktopIconsHidden(false, config_);
+    }
+    overlays_.SyncRegionsToProfile(config_.ActiveProfile());
+    PersistConfig();
+    if (hwnd_ && ::IsWindow(hwnd_)) {
+        ::DestroyWindow(hwnd_);
+    }
+}
+
+void MainWindow::SetActiveTab(StudioTab tab) {
+    activeTab_ = tab;
+    scrollOffsetY_ = 0.0f;
+    rulesScrollY_ = 0.0f;
+    regionsScrollY_ = 0.0f;
+    recordingHotkeySlot_ = 0;
+    if (tab == StudioTab::LiveShields) RefreshOpenWindows();
+    if (hwnd_) ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::RefreshOpenWindows() {
+    openWindows_ = WindowTracker::EnumerateTopLevelWindows();
+    if (hwnd_) ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::ApplyProfileChange(const std::string& profileId) {
+    overlays_.SyncRegionsToProfile(config_.ActiveProfile());
+    if (!config_.SelectProfile(profileId)) return;
+
+    const auto& prof = config_.ActiveProfile();
+    customLabelBox_.text = Utf8ToWide(prof.style.customLabel);
+    customLabelBox_.caretPos = customLabelBox_.text.size();
+
+    overlays_.SetDefaultStyle(prof.style);
+    overlays_.LoadProfileRegions(prof);
+    overlays_.SyncAutoRules(prof, config_.autoApplyRules);
+
+    if (prof.hideDesktopIcons != config_.desktopIconsHidden) {
+        SetDesktopIconsHidden(prof.hideDesktopIcons, config_);
+    }
+
+    pill_.UpdateStatus(overlays_.TotalActiveCount(), overlays_.IsPanicActive(), config_.desktopIconsHidden);
+    SyncTrayTooltip();
+    PersistConfig();
+    if (hwnd_) ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::ToggleDesktopIconsPresentation() {
+    bool nextHidden = !config_.desktopIconsHidden;
+    SetDesktopIconsHidden(nextHidden, config_);
+    config_.ActiveProfile().hideDesktopIcons = nextHidden;
+    pill_.UpdateStatus(overlays_.TotalActiveCount(), overlays_.IsPanicActive(), config_.desktopIconsHidden);
+    SyncTrayTooltip();
+    PersistConfig();
+    if (hwnd_) ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::ToggleFloatingPill() {
+    config_.floatingPillVisible = !config_.floatingPillVisible;
+    pill_.SetVisible(config_.floatingPillVisible);
+    PersistConfig();
+    if (hwnd_) ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::StartSpotlightTour() {
+    tourActive_ = true;
+    tourStep_ = 0;
+    tourAnimPhase_ = 0.0f;
+    activeTab_ = StudioTab::LiveShields;
+    if (hwnd_) {
+        ::SetTimer(hwnd_, kTimerTourAnim, 25, nullptr);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::SyncLanguageAndScale() {
+    Lang lang = CurrentLang();
+    overlays_.SetLanguage(lang);
+    pill_.SetLanguage(lang);
+    pill_.SetUiScale(config_.uiScalePercent);
+    SyncTrayTooltip();
+    PersistConfig();
+    if (hwnd_ && ::IsWindow(hwnd_)) {
+        if (!::IsZoomed(hwnd_)) {
+            RECT wr = {};
+            ::GetWindowRect(hwnd_, &wr);
+            float s = CurrentScale();
+            int minW = static_cast<int>(std::lround(780.0f * s));
+            int minH = static_cast<int>(std::lround(540.0f * s));
+            int curW = static_cast<int>(wr.right - wr.left);
+            int curH = static_cast<int>(wr.bottom - wr.top);
+            if (curW < minW || curH < minH) {
+                RECT desired = {wr.left, wr.top, wr.left + std::max(curW, minW), wr.top + std::max(curH, minH)};
+                RECT cl = ClampRectToNearestMonitor(desired, true, 640, 480);
+                ::SetWindowPos(hwnd_, nullptr, cl.left, cl.top, cl.right - cl.left, cl.bottom - cl.top,
+                               SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::SyncTrayTooltip() {
+    std::wstring tip = L"VEIL \u2014 " + std::to_wstring(overlays_.TotalActiveCount()) +
+                       L" " + Tr(CurrentLang(), StrId::StatusProtected);
+    tray_.UpdateTooltip(tip);
+}
+
+void MainWindow::PersistConfig() {
+    if (!persistEnabled_) return;
+    SaveConfig(config_);
+}
+
+// ============================================================================
+// Offscreen Preview Renderer (docs/preview.png)
+// ============================================================================
+
+bool MainWindow::RenderPreviewToPng(const std::wstring& pngPath, int width, int height) {
+    LayeredSurface surf;
+    if (!surf.EnsureSize(engine_, width, height)) return false;
+
+    // Populate clean preview state if live window list is empty
+    bool hadTour = tourActive_;
+    tourActive_ = false;
+    StudioTab prevTab = activeTab_;
+    activeTab_ = StudioTab::Appearance;
+
+    auto* rt = surf.BeginDraw();
+    if (!rt) {
+        tourActive_ = hadTour;
+        activeTab_ = prevTab;
+        return false;
+    }
+
+    RenderScene(rt, static_cast<float>(width), static_cast<float>(height), 1.0f);
+    bool ok = surf.EndDrawOnly();
+
+    tourActive_ = hadTour;
+    activeTab_ = prevTab;
+
+    if (!ok || !surf.PixelData()) return false;
+    return engine_.SaveBgraToPng(pngPath, width, height, surf.PixelData());
+}
+
+// ============================================================================
+// Rendering
+// ============================================================================
+
+void MainWindow::Paint() {
+    if (!hwnd_) return;
+    RECT cr = {};
+    ::GetClientRect(hwnd_, &cr);
+    int w = std::max(1, static_cast<int>(cr.right - cr.left));
+    int h = std::max(1, static_cast<int>(cr.bottom - cr.top));
+    if (!canvas_.EnsureTarget(engine_, hwnd_, w, h)) return;
+
+    auto* rt = canvas_.BeginDraw();
+    if (!rt) return;
+
+    RenderScene(rt, static_cast<float>(w), static_cast<float>(h), CurrentScale());
+    canvas_.EndDraw();
+}
+
+void MainWindow::RenderScene(ID2D1RenderTarget* rt, float fw, float fh, float s) {
+    clickItems_.clear();
+    rt->Clear(ArgbToD2D(palette::kBgBase));
+
+    // Subtle Noir Glass radial ambient background glow
+    D2D1_GRADIENT_STOP glowStops[2] = {
+        {0.0f, ArgbToD2D(0x165EA8FF)},
+        {1.0f, ArgbToD2D(0x000A0D14)}
+    };
+    ComPtr<ID2D1GradientStopCollection> gsc;
+    ComPtr<ID2D1RadialGradientBrush> rgrad;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(glowStops, 2, gsc.Put())) &&
+        SUCCEEDED(rt->CreateRadialGradientBrush(
+            D2D1::RadialGradientBrushProperties(D2D1::Point2F(fw * 0.25f, 0.0f), D2D1::Point2F(0, 0), fw * 0.6f, fh * 0.45f),
+            gsc.Get(), rgrad.Put()))) {
+        rt->FillRectangle(D2D1::RectF(0, 0, fw, fh), rgrad.Get());
+    }
+
+    float topH = 54.0f * s;
+    float sideW = 216.0f * s;
+
+    RenderTopBar(rt, fw, s);
+    RenderSidebar(rt, fh, s);
+
+    // Content area
+    float pad = 20.0f * s;
+    D2D1_RECT_F content = D2D1::RectF(sideW + pad, topH + 14.0f * s, fw - pad, fh - 16.0f * s);
+
+    // Optional recovery status toast banner at top of content
+    rcToastClose_ = {};
+    if (!statusNotice_.empty()) {
+        D2D1_RECT_F toast = D2D1::RectF(content.left, content.top, content.right, content.top + 32.0f * s);
+        DrawGlassCard(rt, toast, 8.0f * s, 0xFF132620, palette::kSuccessGreen, 1.0f);
+        auto fmt = engine_.CreateTextFormat(11.5f * s, DWRITE_FONT_WEIGHT_MEDIUM);
+        ComPtr<ID2D1SolidColorBrush> br;
+        rt->CreateSolidColorBrush(ArgbToD2D(0xFFD1FAE5), br.Put());
+        if (fmt && br) {
+            rt->DrawTextW(statusNotice_.c_str(), static_cast<UINT32>(statusNotice_.size()), fmt.Get(),
+                          D2D1::RectF(toast.left + 12.0f * s, toast.top, toast.right - 38.0f * s, toast.bottom), br.Get());
+        }
+        rcToastClose_ = D2D1::RectF(toast.right - 28.0f * s, toast.top + 4.0f * s, toast.right - 6.0f * s, toast.bottom - 4.0f * s);
+        int cIdx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({rcToastClose_, kActDismissToast, -1, {}, nullptr});
+        DrawPillButton(rt, engine_, rcToastClose_, L"\u00D7", s, hoverItemIdx_ == cIdx, false, palette::kSuccessGreen, false, 11.0f);
+        content.top = toast.bottom + 10.0f * s;
+    }
+
+    switch (activeTab_) {
+        case StudioTab::LiveShields:      RenderTabLiveShields(rt, content, s); break;
+        case StudioTab::RulesProfiles:    RenderTabRulesProfiles(rt, content, s); break;
+        case StudioTab::Appearance:       RenderTabAppearance(rt, content, s); break;
+        case StudioTab::ShortcutsPresent: RenderTabShortcuts(rt, content, s); break;
+    }
+
+    if (tourActive_) {
+        RenderSpotlightTour(rt, fw, fh, s);
+    }
+}
+
+void MainWindow::RenderTopBar(ID2D1RenderTarget* rt, float fw, float s) {
+    float topH = 54.0f * s;
+    Lang lang = CurrentLang();
+
+    // Subtle glass header surface + divider
+    ComPtr<ID2D1SolidColorBrush> barBg, divBr, txtBr, subBr;
+    rt->CreateSolidColorBrush(ArgbToD2D(0xCC0D121D), barBg.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kBorderSubtle), divBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), txtBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), subBr.Put());
+    if (barBg) rt->FillRectangle(D2D1::RectF(0, 0, fw, topH), barBg.Get());
+    if (divBr) rt->DrawLine(D2D1::Point2F(0, topH), D2D1::Point2F(fw, topH), divBr.Get(), 1.0f);
+
+    // Right controls (built right-to-left)
+    float cy = topH * 0.5f;
+    float btnH = 26.0f * s;
+    float rx = fw - 12.0f * s;
+
+    auto addTopBtn = [&](float w, int action, const std::wstring& lbl, bool active, uint32_t acc = palette::kAccentBlue, bool filled = false) -> D2D1_RECT_F {
+        D2D1_RECT_F rc = D2D1::RectF(rx - w, cy - btnH * 0.5f, rx, cy + btnH * 0.5f);
+        int idx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({rc, action, -1, {}, nullptr});
+        DrawPillButton(rt, engine_, rc, lbl, s, hoverItemIdx_ == idx, active, acc, filled, 11.0f);
+        rx = rc.left - 5.0f * s;
+        return rc;
+    };
+
+    // Window controls: Close, Max, Min
+    addTopBtn(30.0f * s, kActWinClose, L"\u00D7", false, palette::kDangerRose);
+    addTopBtn(30.0f * s, kActWinMax, (hwnd_ && ::IsZoomed(hwnd_)) ? L"\u2750" : L"\u25A1", false);
+    addTopBtn(30.0f * s, kActWinMin, L"\u2014", false);
+    rx -= 8.0f * s;
+
+    // ? Spotlight Tour button
+    D2D1_RECT_F rcHelp = addTopBtn(28.0f * s, kActStartTour, L"?", tourActive_, palette::kAccentViolet, tourActive_);
+    rx -= 6.0f * s;
+
+    // Scale group: - | 100% | +
+    std::wstring pctStr = std::to_wstring(config_.uiScalePercent) + L"%";
+    addTopBtn(26.0f * s, kActScaleUp, L"+", false);
+    addTopBtn(48.0f * s, kActScaleReset, pctStr, config_.uiScalePercent != 100);
+    addTopBtn(26.0f * s, kActScaleDown, L"\u2212", false);
+    rx -= 8.0f * s;
+
+    // Language group: OTO | TR | EN
+    addTopBtn(32.0f * s, kActLangEn, Tr(lang, StrId::LangEn), config_.language == "en");
+    addTopBtn(32.0f * s, kActLangTr, Tr(lang, StrId::LangTr), config_.language == "tr");
+    D2D1_RECT_F rcLangAuto = addTopBtn(42.0f * s, kActLangAuto, Tr(lang, StrId::LangAuto), config_.language == "auto");
+
+    // Brand emblem + wordmark + active profile pill (responsive against right controls!)
+    float embSz = 26.0f * s;
+    DrawVeilEmblem(rt, D2D1::RectF(16.0f * s, (topH - embSz) * 0.5f, 16.0f * s + embSz, (topH + embSz) * 0.5f), s * 0.9f);
+
+    float leftMax = rcLangAuto.left - 14.0f * s;
+    auto brandFmt = engine_.CreateTextFormat(16.0f * s, DWRITE_FONT_WEIGHT_BOLD);
+    auto subFmt = engine_.CreateTextFormat(11.0f * s, DWRITE_FONT_WEIGHT_MEDIUM);
+    if (brandFmt && txtBr) {
+        rt->DrawTextW(L"VEIL", 4, brandFmt.Get(), D2D1::RectF(50.0f * s, 8.0f * s, 120.0f * s, 32.0f * s), txtBr.Get());
+    }
+    std::wstring subtitle = Tr(lang, StrId::AppSubtitle);
+    float subRight = std::min(256.0f * s, leftMax - 8.0f * s);
+    if (subFmt && subBr && subRight > 90.0f * s) {
+        rt->DrawTextW(subtitle.c_str(), static_cast<UINT32>(subtitle.size()), subFmt.Get(),
+                      D2D1::RectF(50.0f * s, 28.0f * s, subRight, 46.0f * s), subBr.Get());
+    }
+
+    if (leftMax > 320.0f * s) {
+        std::wstring profLabel = Utf8ToWide(config_.ActiveProfile().name);
+        D2D1_RECT_F profChip = D2D1::RectF(264.0f * s, 14.0f * s, std::min(372.0f * s, leftMax), 40.0f * s);
+        DrawGlassCard(rt, profChip, 13.0f * s, 0xFF151E30, 0x555EA8FF, 1.0f);
+        auto chipFmt = engine_.CreateTextFormat(11.0f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+        ComPtr<ID2D1SolidColorBrush> accentBr;
+        rt->CreateSolidColorBrush(ArgbToD2D(palette::kAccentBlue), accentBr.Put());
+        if (chipFmt && accentBr) {
+            rt->DrawTextW(profLabel.c_str(), static_cast<UINT32>(profLabel.size()), chipFmt.Get(), profChip, accentBr.Get());
+        }
+    }
+
+    // Tour Step 0 target spans Language + Scale + ? controls
+    tourTargetRects_[0] = D2D1::RectF(rcLangAuto.left - 6.0f * s, rcLangAuto.top - 4.0f * s,
+                                      rcHelp.right + 6.0f * s, rcHelp.bottom + 4.0f * s);
+}
+
+void MainWindow::RenderSidebar(ID2D1RenderTarget* rt, float fh, float s) {
+    float topH = 54.0f * s;
+    float sideW = 216.0f * s;
+    Lang lang = CurrentLang();
+
+    ComPtr<ID2D1SolidColorBrush> bgBr, divBr;
+    rt->CreateSolidColorBrush(ArgbToD2D(0xFF0C101A), bgBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kBorderSubtle), divBr.Put());
+    if (bgBr) rt->FillRectangle(D2D1::RectF(0, topH, sideW, fh), bgBr.Get());
+    if (divBr) rt->DrawLine(D2D1::Point2F(sideW, topH), D2D1::Point2F(sideW, fh), divBr.Get(), 1.0f);
+
+    const StrId tabLabels[4] = {
+        StrId::TabLiveShields,
+        StrId::TabRulesProfiles,
+        StrId::TabAppearance,
+        StrId::TabShortcutsPres
+    };
+    const wchar_t* tabGlyphs[4] = {L"\u25C8", L"\u2699", L"\u25D0", L"\u2318"};
+
+    float y = topH + 18.0f * s;
+    float pad = 12.0f * s;
+    float itemH = 40.0f * s;
+
+    for (int i = 0; i < 4; ++i) {
+        D2D1_RECT_F rc = D2D1::RectF(pad, y, sideW - pad, y + itemH);
+        int cIdx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({rc, kActSelectTab, i, {}, nullptr});
+
+        bool active = (static_cast<int>(activeTab_) == i);
+        bool hovered = (hoverItemIdx_ == cIdx);
+        uint32_t fill = active ? 0xFF172236 : (hovered ? 0xFF121928 : 0x00000000);
+        uint32_t rim = active ? 0x665EA8FF : (hovered ? palette::kBorderSubtle : 0x00000000);
+        DrawGlassCard(rt, rc, 9.0f * s, fill, rim, 1.0f);
+
+        if (active) {
+            ComPtr<ID2D1SolidColorBrush> bar;
+            rt->CreateSolidColorBrush(ArgbToD2D(palette::kAccentBlue), bar.Put());
+            if (bar) {
+                rt->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(rc.left + 3.0f * s, rc.top + 8.0f * s, rc.left + 6.5f * s, rc.bottom - 8.0f * s), 2.0f * s, 2.0f * s),
+                    bar.Get());
+            }
+        }
+
+        auto fmt = engine_.CreateTextFormat(12.5f * s, active ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_MEDIUM);
+        ComPtr<ID2D1SolidColorBrush> txtBr;
+        rt->CreateSolidColorBrush(ArgbToD2D(active ? palette::kTextPrimary : palette::kTextSecondary), txtBr.Put());
+        std::wstring lbl = std::wstring(tabGlyphs[i]) + L"  " + Tr(lang, tabLabels[i]);
+        if (fmt && txtBr) {
+            rt->DrawTextW(lbl.c_str(), static_cast<UINT32>(lbl.size()), fmt.Get(),
+                          D2D1::RectF(rc.left + 14.0f * s, rc.top, rc.right - 8.0f * s, rc.bottom), txtBr.Get());
+        }
+
+        if (i == 1) tourTargetRects_[2] = rc;
+        if (i == 2) tourTargetRects_[3] = rc;
+        if (i == 3) tourTargetRects_[4] = rc;
+        y += itemH + 6.0f * s;
+    }
+
+    // Bottom Live Telemetry Status Card
+    D2D1_RECT_F footer = D2D1::RectF(pad, fh - 98.0f * s, sideW - pad, fh - 14.0f * s);
+    DrawGlassCard(rt, footer, 10.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+
+    int count = overlays_.TotalActiveCount();
+    std::wstring cntLine = std::to_wstring(count) + L" " + Tr(lang, StrId::StatusProtected);
+
+    auto fTitle = engine_.CreateTextFormat(12.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    auto fSub = engine_.CreateTextFormat(10.5f * s, DWRITE_FONT_WEIGHT_MEDIUM);
+    ComPtr<ID2D1SolidColorBrush> dotBr, tBr, sBr;
+    rt->CreateSolidColorBrush(ArgbToD2D(overlays_.IsPanicActive() ? palette::kDangerRose : (count > 0 ? palette::kSuccessGreen : palette::kAccentBlue)), dotBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), tBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(config_.excludeFromCapture ? palette::kSuccessGreen : palette::kWarningAmber), sBr.Put());
+
+    if (dotBr) {
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(footer.left + 16.0f * s, footer.top + 24.0f * s), 4.5f * s, 4.5f * s), dotBr.Get());
+    }
+    if (fTitle && tBr) {
+        rt->DrawTextW(cntLine.c_str(), static_cast<UINT32>(cntLine.size()), fTitle.Get(),
+                      D2D1::RectF(footer.left + 28.0f * s, footer.top + 12.0f * s, footer.right - 10.0f * s, footer.top + 36.0f * s), tBr.Get());
+    }
+    std::wstring stealth = Tr(lang, config_.excludeFromCapture ? StrId::StatusStealthOn : StrId::StatusStealthOff);
+    if (fSub && sBr) {
+        rt->DrawTextW(stealth.c_str(), static_cast<UINT32>(stealth.size()), fSub.Get(),
+                      D2D1::RectF(footer.left + 12.0f * s, footer.top + 42.0f * s, footer.right - 10.0f * s, footer.bottom - 10.0f * s), sBr.Get());
+    }
+}
+
+void MainWindow::RenderTabLiveShields(ID2D1RenderTarget* rt, D2D1_RECT_F area, float s) {
+    Lang lang = CurrentLang();
+    float w = area.right - area.left;
+    float y = area.top;
+
+    auto secFmt = engine_.CreateTextFormat(13.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    auto rowTitleFmt = engine_.CreateTextFormat(12.2f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    auto rowSubFmt = engine_.CreateTextFormat(10.8f * s, DWRITE_FONT_WEIGHT_REGULAR);
+    ComPtr<ID2D1SolidColorBrush> txtBr, subBr;
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), txtBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), subBr.Put());
+
+    // 1. Quick Privacy Actions Bar
+    D2D1_RECT_F qaCard = D2D1::RectF(area.left, y, area.right, y + 76.0f * s);
+    DrawGlassCard(rt, qaCard, 12.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+    // Focus tour highlight neatly on the Pick/Region/Panic action cluster
+    tourTargetRects_[1] = D2D1::RectF(qaCard.left + 12.0f * s, qaCard.top + 30.0f * s,
+                                      qaCard.left + 12.0f * s + (w - 24.0f * s) * 0.74f, qaCard.bottom - 6.0f * s);
+
+    std::wstring qaTitle = Tr(lang, StrId::QuickActionsTitle);
+    if (secFmt && txtBr) {
+        rt->DrawTextW(qaTitle.c_str(), static_cast<UINT32>(qaTitle.size()), secFmt.Get(),
+                      D2D1::RectF(qaCard.left + 14.0f * s, qaCard.top + 8.0f * s, qaCard.right - 14.0f * s, qaCard.top + 28.0f * s), txtBr.Get());
+    }
+
+    float gap = 10.0f * s;
+    float btnW = (w - 28.0f * s - gap * 3.0f) / 4.0f;
+    float by = qaCard.top + 34.0f * s;
+    float bh = 32.0f * s;
+
+    auto addQaBtn = [&](int slot, int action, StrId lbl, uint32_t acc, bool active, bool filled) {
+        D2D1_RECT_F rc = D2D1::RectF(qaCard.left + 14.0f * s + slot * (btnW + gap), by,
+                                     qaCard.left + 14.0f * s + slot * (btnW + gap) + btnW, by + bh);
+        int idx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({rc, action, -1, {}, nullptr});
+        DrawPillButton(rt, engine_, rc, Tr(lang, lbl), s, hoverItemIdx_ == idx, active, acc, filled, 11.8f);
+    };
+
+    addQaBtn(0, kActPickWindow, StrId::BtnPickWindow, palette::kAccentViolet, overlays_.IsWindowPickerActive(), true);
+    addQaBtn(1, kActDrawRegion, StrId::BtnDrawRegion, palette::kAccentBlue, overlays_.IsRegionSnipActive(), true);
+    addQaBtn(2, kActTogglePanic, overlays_.IsPanicActive() ? StrId::BtnPanicActive : StrId::BtnPanicVeil,
+             palette::kDangerRose, overlays_.IsPanicActive(), overlays_.IsPanicActive());
+    addQaBtn(3, kActClearAll, StrId::BtnClearAll, palette::kWarningAmber, false, false);
+
+    y = qaCard.bottom + 14.0f * s;
+
+    // 2. Open Windows Section (top half) + Active Region Veils (bottom section)
+    float remainH = area.bottom - y;
+    float regionsH = std::min(168.0f * s, remainH * 0.34f);
+    float winH = remainH - regionsH - 12.0f * s;
+
+    D2D1_RECT_F winCard = D2D1::RectF(area.left, y, area.right, y + winH);
+    DrawGlassCard(rt, winCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+
+    std::wstring owTitle = Tr(lang, StrId::OpenWindowsTitle);
+    if (secFmt && txtBr) {
+        rt->DrawTextW(owTitle.c_str(), static_cast<UINT32>(owTitle.size()), secFmt.Get(),
+                      D2D1::RectF(winCard.left + 14.0f * s, winCard.top + 10.0f * s, winCard.right - 110.0f * s, winCard.top + 32.0f * s), txtBr.Get());
+    }
+    D2D1_RECT_F rcRef = D2D1::RectF(winCard.right - 90.0f * s, winCard.top + 8.0f * s, winCard.right - 12.0f * s, winCard.top + 32.0f * s);
+    {
+        int idx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({rcRef, kActRefreshWindows, -1, {}, nullptr});
+        DrawPillButton(rt, engine_, rcRef, Tr(lang, StrId::BtnRefresh), s, hoverItemIdx_ == idx, false, palette::kAccentBlue, false, 11.0f);
+    }
+
+    D2D1_RECT_F listClip = D2D1::RectF(winCard.left + 10.0f * s, winCard.top + 40.0f * s, winCard.right - 10.0f * s, winCard.bottom - 10.0f * s);
+    rcWinListArea_ = listClip;
+    float rowH = 44.0f * s;
+    float totalListH = static_cast<float>(openWindows_.size()) * (rowH + 6.0f * s);
+    maxScrollY_ = std::max(0.0f, totalListH - (listClip.bottom - listClip.top));
+    scrollOffsetY_ = std::clamp(scrollOffsetY_, 0.0f, maxScrollY_);
+
+    {
+        ScopedRoundedClip clip(engine_.D2DFactory(), rt, D2D1::RoundedRect(listClip, 6.0f * s, 6.0f * s));
+        if (openWindows_.empty()) {
+            std::wstring empty = Tr(lang, StrId::NoOpenWindows);
+            if (rowSubFmt && subBr) {
+                rt->DrawTextW(empty.c_str(), static_cast<UINT32>(empty.size()), rowSubFmt.Get(),
+                              D2D1::RectF(listClip.left + 8.0f * s, listClip.top + 10.0f * s, listClip.right, listClip.top + 36.0f * s), subBr.Get());
+            }
+        } else {
+            float ry = listClip.top - scrollOffsetY_;
+            for (size_t i = 0; i < openWindows_.size(); ++i) {
+                const auto& win = openWindows_[i];
+                D2D1_RECT_F rr = D2D1::RectF(listClip.left, ry, listClip.right, ry + rowH);
+                ry += rowH + 6.0f * s;
+                if (rr.bottom < listClip.top || rr.top > listClip.bottom) continue;
+
+                bool shielded = overlays_.IsWindowShielded(win.hwnd);
+                DrawGlassCard(rt, rr, 8.0f * s, shielded ? 0xFF162235 : palette::kBgCard,
+                              shielded ? 0x665EA8FF : palette::kBorderSubtle, 1.0f);
+
+                if (rowTitleFmt && txtBr) {
+                    rt->DrawTextW(win.titleW.c_str(), static_cast<UINT32>(win.titleW.size()), rowTitleFmt.Get(),
+                                  D2D1::RectF(rr.left + 12.0f * s, rr.top + 4.0f * s, rr.right - 120.0f * s, rr.top + 23.0f * s), txtBr.Get());
+                }
+                std::wstring subLine = win.processNameW;
+                if (shielded) subLine += L"  •  " + std::wstring(Tr(lang, StrId::StatusShielded));
+                if (rowSubFmt && subBr) {
+                    rt->DrawTextW(subLine.c_str(), static_cast<UINT32>(subLine.size()), rowSubFmt.Get(),
+                                  D2D1::RectF(rr.left + 12.0f * s, rr.top + 22.0f * s, rr.right - 120.0f * s, rr.bottom - 4.0f * s), subBr.Get());
+                }
+
+                D2D1_RECT_F actRc = D2D1::RectF(rr.right - 98.0f * s, rr.top + 8.0f * s, rr.right - 10.0f * s, rr.bottom - 8.0f * s);
+                int cIdx = static_cast<int>(clickItems_.size());
+                clickItems_.push_back({actRc, kActToggleWindowShield, static_cast<int>(i), {}, win.hwnd});
+                DrawPillButton(rt, engine_, actRc, Tr(lang, shielded ? StrId::BtnUnshield : StrId::BtnShield), s,
+                               hoverItemIdx_ == cIdx, shielded, shielded ? palette::kDangerRose : palette::kAccentBlue, shielded, 11.0f);
+            }
+        }
+    }
+
+    // 3. Active Region Veils Card
+    D2D1_RECT_F regCard = D2D1::RectF(area.left, winCard.bottom + 12.0f * s, area.right, area.bottom);
+    DrawGlassCard(rt, regCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+
+    std::wstring regTitle = Tr(lang, StrId::ActiveRegionsTitle);
+    if (secFmt && txtBr) {
+        rt->DrawTextW(regTitle.c_str(), static_cast<UINT32>(regTitle.size()), secFmt.Get(),
+                      D2D1::RectF(regCard.left + 14.0f * s, regCard.top + 10.0f * s, regCard.right - 14.0f * s, regCard.top + 30.0f * s), txtBr.Get());
+    }
+
+    auto regions = overlays_.GetActiveRegions();
+    D2D1_RECT_F regClip = D2D1::RectF(regCard.left + 10.0f * s, regCard.top + 38.0f * s, regCard.right - 10.0f * s, regCard.bottom - 8.0f * s);
+    rcRegListArea_ = regClip;
+    float totalRegH = static_cast<float>(regions.size()) * 42.0f * s;
+    maxRegionsScrollY_ = std::max(0.0f, totalRegH - (regClip.bottom - regClip.top));
+    regionsScrollY_ = std::clamp(regionsScrollY_, 0.0f, maxRegionsScrollY_);
+
+    {
+        ScopedRoundedClip regClipGuard(engine_.D2DFactory(), rt, D2D1::RoundedRect(regClip, 6.0f * s, 6.0f * s));
+        if (regions.empty()) {
+            std::wstring empty = Tr(lang, StrId::NoActiveRegions);
+            if (rowSubFmt && subBr) {
+                rt->DrawTextW(empty.c_str(), static_cast<UINT32>(empty.size()), rowSubFmt.Get(),
+                              D2D1::RectF(regClip.left + 4.0f * s, regClip.top + 6.0f * s, regClip.right, regClip.top + 32.0f * s), subBr.Get());
+            }
+        } else {
+            float ry = regClip.top - regionsScrollY_;
+            for (size_t i = 0; i < regions.size(); ++i) {
+                const auto& reg = regions[i];
+                D2D1_RECT_F rr = D2D1::RectF(regClip.left, ry, regClip.right, ry + 36.0f * s);
+                ry += 42.0f * s;
+                if (rr.bottom < regClip.top || rr.top > regClip.bottom) continue;
+                DrawGlassCard(rt, rr, 8.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+
+                int rw = static_cast<int>(reg.bounds.right - reg.bounds.left);
+                int rh = static_cast<int>(reg.bounds.bottom - reg.bounds.top);
+                std::wstring infoStr = Utf8ToWide(reg.name) + L"  (" + std::to_wstring(rw) + L"\u00D7" + std::to_wstring(rh) + L")";
+                if (rowTitleFmt && txtBr) {
+                    rt->DrawTextW(infoStr.c_str(), static_cast<UINT32>(infoStr.size()), rowTitleFmt.Get(),
+                                  D2D1::RectF(rr.left + 12.0f * s, rr.top, rr.right - 260.0f * s, rr.bottom), txtBr.Get());
+                }
+
+                float bx = rr.right - 8.0f * s;
+                auto addRegBtn = [&](float bw, int act, StrId lbl, bool active, uint32_t acc) {
+                    D2D1_RECT_F rc = D2D1::RectF(bx - bw, rr.top + 5.0f * s, bx, rr.bottom - 5.0f * s);
+                    int idx = static_cast<int>(clickItems_.size());
+                    clickItems_.push_back({rc, act, static_cast<int>(i), reg.id, nullptr});
+                    DrawPillButton(rt, engine_, rc, Tr(lang, lbl), s, hoverItemIdx_ == idx, active, acc, active, 10.5f);
+                    bx = rc.left - 6.0f * s;
+                };
+                addRegBtn(56.0f * s, kActDeleteRegion, StrId::BtnDelete, false, palette::kDangerRose);
+                addRegBtn(64.0f * s, kActCycleRegionStyle, StrId::BtnStyleNext, false, palette::kAccentViolet);
+                addRegBtn(110.0f * s, kActToggleRegionClickThrough,
+                          reg.clickThrough ? StrId::BtnClickThrough : StrId::BtnInteractive,
+                          reg.clickThrough, palette::kAccentBlue);
+            }
+        }
+    }
+}
+
+void MainWindow::RenderTabRulesProfiles(ID2D1RenderTarget* rt, D2D1_RECT_F area, float s) {
+    Lang lang = CurrentLang();
+    float w = area.right - area.left;
+    float y = area.top;
+
+    auto secFmt = engine_.CreateTextFormat(13.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    auto rowTitleFmt = engine_.CreateTextFormat(12.2f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    auto rowSubFmt = engine_.CreateTextFormat(10.8f * s, DWRITE_FONT_WEIGHT_REGULAR);
+    ComPtr<ID2D1SolidColorBrush> txtBr, subBr;
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), txtBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), subBr.Put());
+
+    // 1. Profiles Bar (Kodlama / Toplantı / OBS)
+    D2D1_RECT_F profCard = D2D1::RectF(area.left, y, area.right, y + 96.0f * s);
+    DrawGlassCard(rt, profCard, 12.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+
+    std::wstring pTitle = Tr(lang, StrId::ProfilesTitle);
+    if (secFmt && txtBr) {
+        rt->DrawTextW(pTitle.c_str(), static_cast<UINT32>(pTitle.size()), secFmt.Get(),
+                      D2D1::RectF(profCard.left + 14.0f * s, profCard.top + 10.0f * s, profCard.right - 14.0f * s, profCard.top + 30.0f * s), txtBr.Get());
+    }
+
+    size_t pCount = std::min<size_t>(config_.profiles.size(), 4);
+    float gap = 10.0f * s;
+    float cardW = (w - 28.0f * s - gap * static_cast<float>(pCount > 0 ? pCount - 1 : 0)) / std::max<float>(1.0f, static_cast<float>(pCount));
+    for (size_t i = 0; i < pCount; ++i) {
+        const auto& p = config_.profiles[i];
+        D2D1_RECT_F pr = D2D1::RectF(profCard.left + 14.0f * s + static_cast<float>(i) * (cardW + gap),
+                                     profCard.top + 36.0f * s,
+                                     profCard.left + 14.0f * s + static_cast<float>(i) * (cardW + gap) + cardW,
+                                     profCard.bottom - 12.0f * s);
+        int cIdx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({pr, kActSelectProfile, static_cast<int>(i), p.id, nullptr});
+        bool active = (p.id == config_.activeProfileId);
+        DrawGlassCard(rt, pr, 9.0f * s,
+                      active ? 0xFF182640 : (hoverItemIdx_ == cIdx ? palette::kBgCardHover : palette::kBgElevated),
+                      active ? p.style.accentColor : palette::kBorderSubtle, active ? 1.5f : 1.0f);
+
+        std::wstring pName = Utf8ToWide(p.name);
+        if (rowTitleFmt && txtBr) {
+            rt->DrawTextW(pName.c_str(), static_cast<UINT32>(pName.size()), rowTitleFmt.Get(),
+                          D2D1::RectF(pr.left + 12.0f * s, pr.top + 6.0f * s, pr.right - 12.0f * s, pr.top + 24.0f * s), txtBr.Get());
+        }
+        std::wstring meta = std::to_wstring(p.rules.size()) +
+                            (lang == Lang::TR ? L" kural  \u2022  " : L" rules  \u2022  ") +
+                            Tr(lang, StyleNameId(p.style.style));
+        if (rowSubFmt && subBr) {
+            rt->DrawTextW(meta.c_str(), static_cast<UINT32>(meta.size()), rowSubFmt.Get(),
+                          D2D1::RectF(pr.left + 12.0f * s, pr.top + 25.0f * s, pr.right - 12.0f * s, pr.bottom - 4.0f * s), subBr.Get());
+        }
+    }
+
+    y = profCard.bottom + 14.0f * s;
+
+    // 2. Automatic Shield Rules Card
+    D2D1_RECT_F rulesCard = D2D1::RectF(area.left, y, area.right, area.bottom);
+    DrawGlassCard(rt, rulesCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+
+    std::wstring rTitle = Tr(lang, StrId::AutoRulesTitle);
+    if (secFmt && txtBr) {
+        rt->DrawTextW(rTitle.c_str(), static_cast<UINT32>(rTitle.size()), secFmt.Get(),
+                      D2D1::RectF(rulesCard.left + 14.0f * s, rulesCard.top + 12.0f * s, rulesCard.left + 260.0f * s, rulesCard.top + 34.0f * s), txtBr.Get());
+    }
+
+    // Add Rule button
+    D2D1_RECT_F rcAdd = D2D1::RectF(rulesCard.right - 126.0f * s, rulesCard.top + 9.0f * s, rulesCard.right - 12.0f * s, rulesCard.top + 37.0f * s);
+    {
+        int idx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({rcAdd, kActAddRule, -1, {}, nullptr});
+        DrawPillButton(rt, engine_, rcAdd, Tr(lang, StrId::BtnAddRule), s, hoverItemIdx_ == idx, true, palette::kAccentBlue, true, 11.5f);
+    }
+
+    // Auto-apply toggle row
+    D2D1_RECT_F rcAutoTog = D2D1::RectF(rcAdd.left - 56.0f * s, rulesCard.top + 12.0f * s, rcAdd.left - 14.0f * s, rulesCard.top + 34.0f * s);
+    {
+        int idx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({rcAutoTog, kActToggleAutoApply, -1, {}, nullptr});
+        DrawToggleSwitch(rt, rcAutoTog, config_.autoApplyRules, hoverItemIdx_ == idx, palette::kSuccessGreen);
+    }
+    std::wstring autoLbl = Tr(lang, StrId::AutoApplyToggle);
+    auto rightSub = engine_.CreateTextFormat(11.0f * s, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    if (rightSub && subBr) {
+        rt->DrawTextW(autoLbl.c_str(), static_cast<UINT32>(autoLbl.size()), rightSub.Get(),
+                      D2D1::RectF(rulesCard.left + 250.0f * s, rulesCard.top + 12.0f * s, rcAutoTog.left - 10.0f * s, rulesCard.top + 34.0f * s), subBr.Get());
+    }
+
+    const auto& rules = config_.ActiveProfile().rules;
+    D2D1_RECT_F ruleClip = D2D1::RectF(rulesCard.left + 12.0f * s, rulesCard.top + 48.0f * s, rulesCard.right - 12.0f * s, rulesCard.bottom - 10.0f * s);
+    rcRuleListArea_ = ruleClip;
+    float totalRulesH = static_cast<float>(rules.size()) * 54.0f * s;
+    maxRulesScrollY_ = std::max(0.0f, totalRulesH - (ruleClip.bottom - ruleClip.top));
+    rulesScrollY_ = std::clamp(rulesScrollY_, 0.0f, maxRulesScrollY_);
+
+    {
+        ScopedRoundedClip ruleClipGuard(engine_.D2DFactory(), rt, D2D1::RoundedRect(ruleClip, 6.0f * s, 6.0f * s));
+        if (rules.empty()) {
+            std::wstring empty = Tr(lang, StrId::NoRulesYet);
+            if (rowSubFmt && subBr) {
+                rt->DrawTextW(empty.c_str(), static_cast<UINT32>(empty.size()), rowSubFmt.Get(),
+                              D2D1::RectF(ruleClip.left + 4.0f * s, ruleClip.top + 8.0f * s, ruleClip.right - 4.0f * s, ruleClip.top + 34.0f * s), subBr.Get());
+            }
+        } else {
+            float ry = ruleClip.top - rulesScrollY_;
+            for (size_t i = 0; i < rules.size(); ++i) {
+                const auto& r = rules[i];
+                D2D1_RECT_F rr = D2D1::RectF(ruleClip.left, ry, ruleClip.right, ry + 48.0f * s);
+                ry += 54.0f * s;
+                if (rr.bottom < ruleClip.top || rr.top > ruleClip.bottom) continue;
+                DrawGlassCard(rt, rr, 9.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+
+                D2D1_RECT_F togRc = D2D1::RectF(rr.left + 12.0f * s, rr.top + 13.0f * s, rr.left + 52.0f * s, rr.top + 35.0f * s);
+                int tIdx = static_cast<int>(clickItems_.size());
+                clickItems_.push_back({togRc, kActToggleRuleEnabled, static_cast<int>(i), r.id, nullptr});
+                DrawToggleSwitch(rt, togRc, r.enabled, hoverItemIdx_ == tIdx, palette::kAccentBlue);
+
+                std::wstring rn = Utf8ToWide(r.name);
+                if (rowTitleFmt && txtBr) {
+                    rt->DrawTextW(rn.c_str(), static_cast<UINT32>(rn.size()), rowTitleFmt.Get(),
+                                  D2D1::RectF(togRc.right + 12.0f * s, rr.top + 5.0f * s, rr.right - 165.0f * s, rr.top + 24.0f * s), txtBr.Get());
+                }
+                std::wstring pat;
+                if (!r.processPattern.empty()) pat += L"exe: " + Utf8ToWide(r.processPattern);
+                if (!r.titlePattern.empty()) {
+                    if (!pat.empty()) pat += L"   \u2022   ";
+                    pat += L"title: " + Utf8ToWide(r.titlePattern);
+                }
+                if (!r.useDefaultStyle) {
+                    pat += L"   \u2022   ";
+                    pat += Tr(lang, StyleNameId(r.styleOverride));
+                }
+                if (rowSubFmt && subBr) {
+                    rt->DrawTextW(pat.c_str(), static_cast<UINT32>(pat.size()), rowSubFmt.Get(),
+                                  D2D1::RectF(togRc.right + 12.0f * s, rr.top + 24.0f * s, rr.right - 165.0f * s, rr.bottom - 5.0f * s), subBr.Get());
+                }
+
+                D2D1_RECT_F rcDel = D2D1::RectF(rr.right - 68.0f * s, rr.top + 10.0f * s, rr.right - 10.0f * s, rr.bottom - 10.0f * s);
+                D2D1_RECT_F rcEd  = D2D1::RectF(rcDel.left - 76.0f * s, rr.top + 10.0f * s, rcDel.left - 8.0f * s, rr.bottom - 10.0f * s);
+                int eIdx = static_cast<int>(clickItems_.size());
+                clickItems_.push_back({rcEd, kActEditRule, static_cast<int>(i), r.id, nullptr});
+                int dIdx = static_cast<int>(clickItems_.size());
+                clickItems_.push_back({rcDel, kActDeleteRule, static_cast<int>(i), r.id, nullptr});
+
+                DrawPillButton(rt, engine_, rcEd, Tr(lang, StrId::BtnEdit), s, hoverItemIdx_ == eIdx, false, palette::kAccentBlue, false, 11.0f);
+                DrawPillButton(rt, engine_, rcDel, Tr(lang, StrId::BtnDelete), s, hoverItemIdx_ == dIdx, false, palette::kDangerRose, false, 11.0f);
+            }
+        }
+    }
+}
+
+void MainWindow::RenderTabAppearance(ID2D1RenderTarget* rt, D2D1_RECT_F area, float s) {
+    Lang lang = CurrentLang();
+    auto& st = config_.ActiveProfile().style;
+    float w = area.right - area.left;
+
+    auto secFmt = engine_.CreateTextFormat(13.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    auto lblFmt = engine_.CreateTextFormat(11.8f * s, DWRITE_FONT_WEIGHT_MEDIUM);
+    auto valFmt = engine_.CreateTextFormat(11.8f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    ComPtr<ID2D1SolidColorBrush> txtBr, subBr;
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), txtBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), subBr.Put());
+
+    // Top row: 4 Visual Style Thumbnail Cards
+    float topH = 122.0f * s;
+    D2D1_RECT_F stylesCard = D2D1::RectF(area.left, area.top, area.right, area.top + topH);
+    DrawGlassCard(rt, stylesCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+
+    std::wstring stTitle = Tr(lang, StrId::StylesTitle);
+    if (secFmt && txtBr) {
+        rt->DrawTextW(stTitle.c_str(), static_cast<UINT32>(stTitle.size()), secFmt.Get(),
+                      D2D1::RectF(stylesCard.left + 14.0f * s, stylesCard.top + 8.0f * s, stylesCard.right - 14.0f * s, stylesCard.top + 28.0f * s), txtBr.Get());
+    }
+
+    float gap = 10.0f * s;
+    float tileW = (w - 28.0f * s - gap * 3.0f) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
+        VeilStyle vs = static_cast<VeilStyle>(i);
+        D2D1_RECT_F tr = D2D1::RectF(stylesCard.left + 14.0f * s + i * (tileW + gap),
+                                     stylesCard.top + 34.0f * s,
+                                     stylesCard.left + 14.0f * s + i * (tileW + gap) + tileW,
+                                     stylesCard.bottom - 12.0f * s);
+        int idx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({tr, kActSelectStyle, i, {}, nullptr});
+
+        bool selected = (st.style == vs);
+        StyleSettings thumbStyle = st;
+        thumbStyle.style = vs;
+        thumbStyle.showBadge = false;
+        thumbStyle.cornerRadius = 8.0f;
+
+        D2D1_RECT_F previewBox = D2D1::RectF(tr.left + 6.0f * s, tr.top + 6.0f * s, tr.right - 6.0f * s, tr.bottom - 26.0f * s);
+        DrawGlassCard(rt, tr, 10.0f * s, selected ? 0xFF192740 : palette::kBgCard,
+                      selected ? palette::kAccentBlue : (hoverItemIdx_ == idx ? palette::kBorderStrong : palette::kBorderSubtle),
+                      selected ? 1.8f : 1.0f);
+        DrawVeilSurface(rt, engine_, previewBox, thumbStyle, L"", s * 0.8f, 1.0f, false, L"", false);
+
+        auto tFmt = engine_.CreateTextFormat(10.8f * s, selected ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_MEDIUM,
+                                             DWRITE_TEXT_ALIGNMENT_CENTER);
+        std::wstring sName = Tr(lang, StyleNameId(vs));
+        if (tFmt && txtBr) {
+            rt->DrawTextW(sName.c_str(), static_cast<UINT32>(sName.size()), tFmt.Get(),
+                          D2D1::RectF(tr.left + 4.0f * s, tr.bottom - 24.0f * s, tr.right - 4.0f * s, tr.bottom - 4.0f * s), txtBr.Get());
+        }
+    }
+
+    // Bottom split: Left = Controls, Right = Live Preview
+    float splitY = stylesCard.bottom + 14.0f * s;
+    float leftW = (w - 14.0f * s) * 0.50f;
+    D2D1_RECT_F ctrlCard = D2D1::RectF(area.left, splitY, area.left + leftW, area.bottom);
+    D2D1_RECT_F prevCard = D2D1::RectF(ctrlCard.right + 14.0f * s, splitY, area.right, area.bottom);
+
+    DrawGlassCard(rt, ctrlCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+    DrawGlassCard(rt, prevCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+
+    // Controls inside left card
+    float pad = 16.0f * s;
+    float cy = ctrlCard.top + 14.0f * s;
+    float cw = (ctrlCard.right - ctrlCard.left) - pad * 2.0f;
+
+    // Opacity slider
+    {
+        wchar_t buf[32];
+        std::swprintf(buf, 32, L"%d%%", static_cast<int>(std::lround(st.opacity * 100.0f)));
+        std::wstring l = Tr(lang, StrId::OpacityLabel);
+        if (lblFmt && subBr) rt->DrawTextW(l.c_str(), static_cast<UINT32>(l.size()), lblFmt.Get(), D2D1::RectF(ctrlCard.left + pad, cy, ctrlCard.right - pad - 60.0f * s, cy + 20.0f * s), subBr.Get());
+        if (valFmt && txtBr) rt->DrawTextW(buf, static_cast<UINT32>(std::wcslen(buf)), valFmt.Get(), D2D1::RectF(ctrlCard.right - pad - 64.0f * s, cy, ctrlCard.right - pad, cy + 20.0f * s), txtBr.Get());
+        cy += 22.0f * s;
+        rcOpacitySlider_ = D2D1::RectF(ctrlCard.left + pad, cy, ctrlCard.right - pad, cy + 22.0f * s);
+        float norm = (st.opacity - 0.15f) / 0.85f;
+        DrawSliderBar(rt, rcOpacitySlider_, norm, activeSliderDrag_ == 1, st.accentColor);
+        cy += 34.0f * s;
+    }
+
+    // Corner radius slider
+    {
+        wchar_t buf[32];
+        std::swprintf(buf, 32, L"%d px", static_cast<int>(std::lround(st.cornerRadius)));
+        std::wstring l = Tr(lang, StrId::CornerRadiusLabel);
+        if (lblFmt && subBr) rt->DrawTextW(l.c_str(), static_cast<UINT32>(l.size()), lblFmt.Get(), D2D1::RectF(ctrlCard.left + pad, cy, ctrlCard.right - pad - 60.0f * s, cy + 20.0f * s), subBr.Get());
+        if (valFmt && txtBr) rt->DrawTextW(buf, static_cast<UINT32>(std::wcslen(buf)), valFmt.Get(), D2D1::RectF(ctrlCard.right - pad - 64.0f * s, cy, ctrlCard.right - pad, cy + 20.0f * s), txtBr.Get());
+        cy += 22.0f * s;
+        rcRadiusSlider_ = D2D1::RectF(ctrlCard.left + pad, cy, ctrlCard.right - pad, cy + 22.0f * s);
+        DrawSliderBar(rt, rcRadiusSlider_, st.cornerRadius / 32.0f, activeSliderDrag_ == 2, st.accentColor);
+        cy += 36.0f * s;
+    }
+
+    // Primary & Accent color pickers
+    auto drawColorRow = [&](StrId lblId, uint32_t color, int action) {
+        std::wstring l = Tr(lang, lblId);
+        if (lblFmt && txtBr) {
+            rt->DrawTextW(l.c_str(), static_cast<UINT32>(l.size()), lblFmt.Get(),
+                          D2D1::RectF(ctrlCard.left + pad, cy, ctrlCard.right - pad - 150.0f * s, cy + 30.0f * s), txtBr.Get());
+        }
+        D2D1_RECT_F sw = D2D1::RectF(ctrlCard.right - pad - 144.0f * s, cy + 3.0f * s, ctrlCard.right - pad - 102.0f * s, cy + 27.0f * s);
+        DrawGlassCard(rt, sw, 6.0f * s, color, palette::kBorderStrong, 1.2f);
+        D2D1_RECT_F btn = D2D1::RectF(ctrlCard.right - pad - 94.0f * s, cy, ctrlCard.right - pad, cy + 30.0f * s);
+        int idx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({btn, action, -1, {}, nullptr});
+        DrawPillButton(rt, engine_, btn, Tr(lang, StrId::BtnPickColor), s, hoverItemIdx_ == idx, false, palette::kAccentBlue, false, 11.0f);
+        cy += 38.0f * s;
+    };
+    drawColorRow(StrId::PrimaryColorLabel, st.primaryColor, kActPickPrimaryColor);
+    drawColorRow(StrId::AccentColorLabel, st.accentColor, kActPickAccentColor);
+
+    // Custom Veil Label D2DTextBox
+    {
+        std::wstring l = Tr(lang, StrId::CustomLabelTitle);
+        if (lblFmt && subBr) {
+            rt->DrawTextW(l.c_str(), static_cast<UINT32>(l.size()), lblFmt.Get(),
+                          D2D1::RectF(ctrlCard.left + pad, cy, ctrlCard.left + pad + cw, cy + 18.0f * s), subBr.Get());
+        }
+        cy += 22.0f * s;
+        customLabelBox_.placeholder = Tr(lang, StrId::OverlayDefaultBadge);
+        customLabelBox_.bounds = D2D1::RectF(ctrlCard.left + pad, cy, ctrlCard.right - pad, cy + 32.0f * s);
+        customLabelBox_.Draw(rt, engine_, s, caretVisible_);
+        cy += 42.0f * s;
+    }
+
+    // Show Badge toggle
+    {
+        std::wstring l = Tr(lang, StrId::ShowBadgeToggle);
+        if (lblFmt && txtBr) {
+            rt->DrawTextW(l.c_str(), static_cast<UINT32>(l.size()), lblFmt.Get(),
+                          D2D1::RectF(ctrlCard.left + pad, cy, ctrlCard.right - pad - 56.0f * s, cy + 24.0f * s), txtBr.Get());
+        }
+        D2D1_RECT_F tog = D2D1::RectF(ctrlCard.right - pad - 44.0f * s, cy + 1.0f * s, ctrlCard.right - pad, cy + 23.0f * s);
+        int idx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({tog, kActToggleShowBadge, -1, {}, nullptr});
+        DrawToggleSwitch(rt, tog, st.showBadge, hoverItemIdx_ == idx, st.accentColor);
+    }
+
+    // Right card: Interactive Live Preview over mock sensitive content (so opacity & frosting are clearly visible!)
+    std::wstring pHead = Tr(lang, StrId::LivePreviewTitle);
+    if (secFmt && txtBr) {
+        rt->DrawTextW(pHead.c_str(), static_cast<UINT32>(pHead.size()), secFmt.Get(),
+                      D2D1::RectF(prevCard.left + 16.0f * s, prevCard.top + 12.0f * s, prevCard.right - 16.0f * s, prevCard.top + 34.0f * s), txtBr.Get());
+    }
+
+    D2D1_RECT_F stage = D2D1::RectF(prevCard.left + 16.0f * s, prevCard.top + 42.0f * s, prevCard.right - 16.0f * s, prevCard.bottom - 16.0f * s);
+    DrawGlassCard(rt, stage, 10.0f * s, 0xFF0E1525, palette::kBorderSubtle, 1.0f);
+
+    // Simulated sensitive code lines underneath the veil preview so opacity slider visibly reveals/hides them!
+    {
+        ScopedRoundedClip clip(engine_.D2DFactory(), rt, D2D1::RoundedRect(stage, 10.0f * s, 10.0f * s));
+        auto mono = engine_.CreateTextFormat(11.0f * s, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+        ComPtr<ID2D1SolidColorBrush> codeBr, keyBr;
+        rt->CreateSolidColorBrush(ArgbToD2D(0xFF475569), codeBr.Put());
+        rt->CreateSolidColorBrush(ArgbToD2D(0xFF38BDF8), keyBr.Put());
+        const wchar_t* lines[7] = {
+            L"API_SECRET_KEY=sk_live_9f83a7c1e2b4d608",
+            L"DATABASE_URL=postgres://admin:••••@db.internal",
+            L"DISCORD_WEBHOOK=https://discord.com/api/...",
+            L"STRIPE_TOKEN=rk_live_51N9x8Q2mV0p...",
+            L"PRIVATE_DM: \"Hey, here is the staging password\"",
+            L"JWT_SIGNING_SECRET=eyJhbGciOiJIUzI1NiJ9...",
+            L"AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"
+        };
+        float ly = stage.top + 18.0f * s;
+        for (int i = 0; i < 7 && ly + 22.0f * s < stage.bottom; ++i) {
+            if (mono && (i % 2 == 0 ? keyBr : codeBr)) {
+                rt->DrawTextW(lines[i], static_cast<UINT32>(std::wcslen(lines[i])), mono.Get(),
+                              D2D1::RectF(stage.left + 16.0f * s, ly, stage.right - 16.0f * s, ly + 22.0f * s),
+                              (i % 2 == 0) ? keyBr.Get() : codeBr.Get());
+            }
+            ly += 28.0f * s;
+        }
+
+        // Actual live Veil Surface rendered over the stage!
+        D2D1_RECT_F veilRc = D2D1::RectF(stage.left + 14.0f * s, stage.top + 14.0f * s, stage.right - 14.0f * s, stage.bottom - 14.0f * s);
+        std::wstring badge = !st.customLabel.empty() ? Utf8ToWide(st.customLabel) : std::wstring(Tr(lang, StrId::OverlayDefaultBadge));
+        DrawVeilSurface(rt, engine_, veilRc, st, badge, s, 1.0f, false, L"", false);
+    }
+}
+
+void MainWindow::RenderTabShortcuts(ID2D1RenderTarget* rt, D2D1_RECT_F area, float s) {
+    Lang lang = CurrentLang();
+    float y = area.top;
+
+    auto secFmt = engine_.CreateTextFormat(13.5f * s, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    auto lblFmt = engine_.CreateTextFormat(12.0f * s, DWRITE_FONT_WEIGHT_MEDIUM);
+    auto subFmt = engine_.CreateTextFormat(10.5f * s, DWRITE_FONT_WEIGHT_REGULAR);
+    ComPtr<ID2D1SolidColorBrush> txtBr, subBr, warnBr;
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), txtBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), subBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kWarningAmber), warnBr.Put());
+
+    // 1. 5 Global Hotkeys Card
+    float hkCardH = 266.0f * s;
+    D2D1_RECT_F hkCard = D2D1::RectF(area.left, y, area.right, y + hkCardH);
+    DrawGlassCard(rt, hkCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+
+    std::wstring hkTitle = Tr(lang, StrId::HotkeysTitle);
+    if (secFmt && txtBr) {
+        rt->DrawTextW(hkTitle.c_str(), static_cast<UINT32>(hkTitle.size()), secFmt.Get(),
+                      D2D1::RectF(hkCard.left + 16.0f * s, hkCard.top + 10.0f * s, hkCard.right - 180.0f * s, hkCard.top + 34.0f * s), txtBr.Get());
+    }
+    D2D1_RECT_F rcReset = D2D1::RectF(hkCard.right - 156.0f * s, hkCard.top + 8.0f * s, hkCard.right - 14.0f * s, hkCard.top + 34.0f * s);
+    {
+        int idx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({rcReset, kActResetHotkeys, -1, {}, nullptr});
+        DrawPillButton(rt, engine_, rcReset, Tr(lang, StrId::BtnResetHotkeys), s, hoverItemIdx_ == idx, false, palette::kAccentBlue, false, 10.8f);
+    }
+
+    struct HkRow {
+        HotkeyId id;
+        StrId label;
+        const std::string* value;
+    };
+    HkRow rows[5] = {
+        {HotkeyId::PanicToggle,        StrId::HkPanic,        &config_.hotkeys.panicToggle},
+        {HotkeyId::RegionSnip,         StrId::HkRegionSnip,   &config_.hotkeys.regionSnip},
+        {HotkeyId::WindowPicker,       StrId::HkWindowPicker, &config_.hotkeys.windowPicker},
+        {HotkeyId::PeekHold,           StrId::HkPeekHold,     &config_.hotkeys.peekHold},
+        {HotkeyId::DesktopIconsToggle, StrId::HkDesktopIcons, &config_.hotkeys.desktopIconsToggle}
+    };
+
+    float ry = hkCard.top + 44.0f * s;
+    for (int i = 0; i < 5; ++i) {
+        D2D1_RECT_F rr = D2D1::RectF(hkCard.left + 14.0f * s, ry, hkCard.right - 14.0f * s, ry + 38.0f * s);
+        DrawGlassCard(rt, rr, 8.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+
+        std::wstring l = Tr(lang, rows[i].label);
+        if (lblFmt && txtBr) {
+            rt->DrawTextW(l.c_str(), static_cast<UINT32>(l.size()), lblFmt.Get(),
+                          D2D1::RectF(rr.left + 12.0f * s, rr.top, rr.right - 250.0f * s, rr.bottom), txtBr.Get());
+        }
+
+        if (hotkeys_.HasConflict(rows[i].id) && recordingHotkeySlot_ != static_cast<int>(rows[i].id)) {
+            std::wstring cf = Tr(lang, StrId::HkConflict);
+            if (subFmt && warnBr) {
+                rt->DrawTextW(cf.c_str(), static_cast<UINT32>(cf.size()), subFmt.Get(),
+                              D2D1::RectF(rr.right - 255.0f * s, rr.top, rr.right - 196.0f * s, rr.bottom), warnBr.Get());
+            }
+        }
+
+        bool recording = (recordingHotkeySlot_ == static_cast<int>(rows[i].id));
+        D2D1_RECT_F kBtn = D2D1::RectF(rr.right - 190.0f * s, rr.top + 5.0f * s, rr.right - 10.0f * s, rr.bottom - 5.0f * s);
+        int idx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({kBtn, kActRecordHotkey, static_cast<int>(rows[i].id), {}, nullptr});
+        std::wstring kText = recording ? std::wstring(Tr(lang, StrId::HkPressKeys)) : Utf8ToWide(*rows[i].value);
+        DrawPillButton(rt, engine_, kBtn, kText, s, hoverItemIdx_ == idx, recording,
+                       recording ? palette::kWarningAmber : palette::kAccentBlue, recording, 11.0f);
+        ry += 43.0f * s;
+    }
+
+    y = hkCard.bottom + 14.0f * s;
+
+    // 2. Presentation Mode & Capture Stealth Card
+    D2D1_RECT_F presCard = D2D1::RectF(area.left, y, area.right, area.bottom);
+    DrawGlassCard(rt, presCard, 12.0f * s, palette::kBgElevated, palette::kBorderSubtle, 1.0f);
+
+    std::wstring prTitle = Tr(lang, StrId::PresentationTitle);
+    if (secFmt && txtBr) {
+        rt->DrawTextW(prTitle.c_str(), static_cast<UINT32>(prTitle.size()), secFmt.Get(),
+                      D2D1::RectF(presCard.left + 16.0f * s, presCard.top + 10.0f * s, presCard.right - 16.0f * s, presCard.top + 34.0f * s), txtBr.Get());
+    }
+
+    float py = presCard.top + 42.0f * s;
+    auto drawToggleRow = [&](StrId titleId, StrId noteId, bool state, int action, uint32_t acc) {
+        float rowH = (noteId != StrId::Count) ? 46.0f * s : 36.0f * s;
+        if (py + rowH > presCard.bottom - 6.0f * s) return;
+        D2D1_RECT_F rr = D2D1::RectF(presCard.left + 14.0f * s, py, presCard.right - 14.0f * s, py + rowH);
+        DrawGlassCard(rt, rr, 8.0f * s, palette::kBgCard, palette::kBorderSubtle, 1.0f);
+
+        std::wstring l = Tr(lang, titleId);
+        if (lblFmt && txtBr) {
+            rt->DrawTextW(l.c_str(), static_cast<UINT32>(l.size()), lblFmt.Get(),
+                          D2D1::RectF(rr.left + 12.0f * s, rr.top + (noteId != StrId::Count ? 4.0f * s : 0.0f),
+                                      rr.right - 68.0f * s, noteId != StrId::Count ? rr.top + 24.0f * s : rr.bottom),
+                          txtBr.Get());
+        }
+        if (noteId != StrId::Count && subFmt && subBr) {
+            std::wstring n = Tr(lang, noteId);
+            rt->DrawTextW(n.c_str(), static_cast<UINT32>(n.size()), subFmt.Get(),
+                          D2D1::RectF(rr.left + 12.0f * s, rr.top + 23.0f * s, rr.right - 68.0f * s, rr.bottom - 4.0f * s), subBr.Get());
+        }
+
+        D2D1_RECT_F tog = D2D1::RectF(rr.right - 56.0f * s, (rr.top + rr.bottom) * 0.5f - 11.0f * s,
+                                      rr.right - 12.0f * s, (rr.top + rr.bottom) * 0.5f + 11.0f * s);
+        int idx = static_cast<int>(clickItems_.size());
+        clickItems_.push_back({tog, action, -1, {}, nullptr});
+        DrawToggleSwitch(rt, tog, state, hoverItemIdx_ == idx, acc);
+        py += rowH + 8.0f * s;
+    };
+
+    drawToggleRow(StrId::ToggleHideDesktopIcons, StrId::DesktopRecoveryNote, config_.desktopIconsHidden, kActToggleDesktopIcons, palette::kSuccessGreen);
+    drawToggleRow(StrId::ToggleFloatingPill, StrId::Count, config_.floatingPillVisible, kActToggleFloatingPill, palette::kAccentBlue);
+    drawToggleRow(StrId::ToggleExcludeCapture, StrId::Count, config_.excludeFromCapture, kActToggleExcludeCapture, palette::kAccentViolet);
+    drawToggleRow(StrId::ToggleStartMinimized, StrId::Count, config_.startMinimized, kActToggleStartMinimized, palette::kAccentBlue);
+}
+
+// ============================================================================
+// Animated Spotlight Guided Tour (Oval Cutout + Marching Dashed Arrow - - ->)
+// ============================================================================
+
+void MainWindow::RenderSpotlightTour(ID2D1RenderTarget* rt, float fw, float fh, float s) {
+    if (!engine_.D2DFactory()) return;
+    Lang lang = CurrentLang();
+    int step = std::clamp(tourStep_, 0, 4);
+    D2D1_RECT_F target = tourTargetRects_[step];
+    if (target.right <= target.left || target.bottom <= target.top) {
+        target = D2D1::RectF(fw * 0.35f, fh * 0.35f, fw * 0.65f, fh * 0.55f);
+    }
+
+    float cx = (target.left + target.right) * 0.5f;
+    float cy = (target.top + target.bottom) * 0.5f;
+    float pulse = 1.0f + 0.035f * std::sin(tourAnimPhase_ * 0.14f);
+    float rx = std::min(fw * 0.28f, std::max(38.0f * s, (target.right - target.left) * 0.56f)) * pulse;
+    float ry = std::min(fh * 0.22f, std::max(24.0f * s, (target.bottom - target.top) * 0.68f)) * pulse;
+    cx = std::clamp(cx, rx + 14.0f * s, fw - rx - 14.0f * s);
+    cy = std::clamp(cy, ry + 14.0f * s, fh - ry - 14.0f * s);
+
+    // 1. Dark Scrim with True Oval Cutout (ID2D1PathGeometry EXCLUDE)
+    ComPtr<ID2D1RectangleGeometry> fullGeom;
+    ComPtr<ID2D1EllipseGeometry> ovalGeom;
+    ComPtr<ID2D1PathGeometry> cutoutGeom;
+    if (SUCCEEDED(engine_.D2DFactory()->CreateRectangleGeometry(D2D1::RectF(0, 0, fw, fh), fullGeom.Put())) &&
+        SUCCEEDED(engine_.D2DFactory()->CreateEllipseGeometry(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), ovalGeom.Put())) &&
+        SUCCEEDED(engine_.D2DFactory()->CreatePathGeometry(cutoutGeom.Put()))) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(cutoutGeom->Open(sink.Put()))) {
+            fullGeom->CombineWithGeometry(ovalGeom.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get());
+            sink->Close();
+        }
+        ComPtr<ID2D1SolidColorBrush> scrim;
+        rt->CreateSolidColorBrush(D2D1::ColorF(0.02f, 0.04f, 0.08f, 0.72f), scrim.Put());
+        if (scrim) rt->FillGeometry(cutoutGeom.Get(), scrim.Get());
+    }
+
+    // Glowing luminous oval ring
+    ComPtr<ID2D1SolidColorBrush> haloBr, ringBr;
+    rt->CreateSolidColorBrush(ArgbToD2D(0x455EA8FF), haloBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kAccentBlue), ringBr.Put());
+    if (haloBr) rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx + 4.0f * s, ry + 4.0f * s), haloBr.Get(), 6.0f * s);
+    if (ringBr) rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), ringBr.Get(), 2.2f * s);
+
+    // 2. Position Floating Glass Tooltip Card nicely away from the oval
+    float cardW = 360.0f * s;
+    float cardH = 176.0f * s;
+    float cardX = (cx < fw * 0.5f) ? std::min(fw - cardW - 28.0f * s, cx + rx + 58.0f * s)
+                                   : std::max(28.0f * s, cx - rx - cardW - 58.0f * s);
+    float cardY = (cy < fh * 0.5f) ? std::min(fh - cardH - 28.0f * s, cy + ry + 46.0f * s)
+                                   : std::max(72.0f * s, cy - ry - cardH - 36.0f * s);
+    D2D1_RECT_F card = D2D1::RectF(cardX, cardY, cardX + cardW, cardY + cardH);
+
+    // 3. Animated Marching-Ants Dashed Curved Arrow (- - ->) from Card to Oval Edge
+    D2D1_POINT_2F startPt = D2D1::Point2F((card.left + card.right) * 0.5f,
+                                          (cy < card.top) ? card.top : ((cy > card.bottom) ? card.bottom : (card.top + card.bottom) * 0.5f));
+    if (cx < card.left - 12.0f * s) startPt = D2D1::Point2F(card.left, (card.top + card.bottom) * 0.5f);
+    else if (cx > card.right + 12.0f * s) startPt = D2D1::Point2F(card.right, (card.top + card.bottom) * 0.5f);
+
+    float dx = cx - startPt.x;
+    float dy = cy - startPt.y;
+    float angle = std::atan2(dy, dx);
+    // Point on ellipse boundary facing the tooltip card
+    D2D1_POINT_2F endPt = D2D1::Point2F(cx - std::cos(angle) * (rx + 8.0f * s),
+                                        cy - std::sin(angle) * (ry + 8.0f * s));
+    D2D1_POINT_2F ctrlPt = D2D1::Point2F((startPt.x + endPt.x) * 0.5f - (endPt.y - startPt.y) * 0.18f,
+                                         (startPt.y + endPt.y) * 0.5f + (endPt.x - startPt.x) * 0.18f);
+
+    ComPtr<ID2D1PathGeometry> arrowPath;
+    if (SUCCEEDED(engine_.D2DFactory()->CreatePathGeometry(arrowPath.Put()))) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(arrowPath->Open(sink.Put()))) {
+            sink->BeginFigure(startPt, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(ctrlPt, endPt));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+        }
+
+        float dashes[2] = {5.0f, 4.0f};
+        D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_CUSTOM, -tourAnimPhase_ * 0.35f);
+        ComPtr<ID2D1StrokeStyle> dashStyle;
+        engine_.D2DFactory()->CreateStrokeStyle(ssp, dashes, 2, dashStyle.Put());
+        if (ringBr && dashStyle) {
+            rt->DrawGeometry(arrowPath.Get(), ringBr.Get(), 2.6f * s, dashStyle.Get());
+        }
+
+        // Arrowhead tangent from quadratic control point -> endPt
+        float tipAng = std::atan2(endPt.y - ctrlPt.y, endPt.x - ctrlPt.x);
+        float headLen = 11.0f * s;
+        D2D1_POINT_2F w1 = D2D1::Point2F(endPt.x - headLen * std::cos(tipAng - 0.52f),
+                                         endPt.y - headLen * std::sin(tipAng - 0.52f));
+        D2D1_POINT_2F w2 = D2D1::Point2F(endPt.x - headLen * std::cos(tipAng + 0.52f),
+                                         endPt.y - headLen * std::sin(tipAng + 0.52f));
+        if (ringBr) {
+            rt->DrawLine(w1, endPt, ringBr.Get(), 2.6f * s);
+            rt->DrawLine(w2, endPt, ringBr.Get(), 2.6f * s);
+        }
+    }
+
+    // 4. Floating Glass Tooltip Card Content
+    DrawGlassCard(rt, card, 14.0f * s, 0xF5111827, palette::kAccentBlue, 1.5f);
+
+    const StrId titles[5] = {
+        StrId::TourStep1Title, StrId::TourStep2Title, StrId::TourStep3Title,
+        StrId::TourStep4Title, StrId::TourStep5Title
+    };
+    const StrId bodies[5] = {
+        StrId::TourStep1Body, StrId::TourStep2Body, StrId::TourStep3Body,
+        StrId::TourStep4Body, StrId::TourStep5Body
+    };
+
+    auto tFmt = engine_.CreateTextFormat(14.5f * s, DWRITE_FONT_WEIGHT_BOLD);
+    auto bFmt = engine_.CreateTextFormat(11.8f * s, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    if (bFmt) bFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    ComPtr<ID2D1SolidColorBrush> tBr, bBr, dotOffBr;
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextPrimary), tBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(palette::kTextSecondary), bBr.Put());
+    rt->CreateSolidColorBrush(ArgbToD2D(0xFF334155), dotOffBr.Put());
+
+    float pad = 18.0f * s;
+    std::wstring stepTitle = Tr(lang, titles[step]);
+    std::wstring stepBody = Tr(lang, bodies[step]);
+    if (tFmt && tBr) {
+        rt->DrawTextW(stepTitle.c_str(), static_cast<UINT32>(stepTitle.size()), tFmt.Get(),
+                      D2D1::RectF(card.left + pad, card.top + 14.0f * s, card.right - pad, card.top + 38.0f * s), tBr.Get());
+    }
+    if (bFmt && bBr) {
+        rt->DrawTextW(stepBody.c_str(), static_cast<UINT32>(stepBody.size()), bFmt.Get(),
+                      D2D1::RectF(card.left + pad, card.top + 44.0f * s, card.right - pad, card.bottom - 52.0f * s), bBr.Get());
+    }
+
+    // Pagination dots + Back / Next / Skip buttons
+    float by = card.bottom - 40.0f * s;
+    for (int i = 0; i < 5; ++i) {
+        float dotX = card.left + pad + i * 13.0f * s;
+        float dotY = by + 13.0f * s;
+        ID2D1SolidColorBrush* db = (i == step) ? ringBr.Get() : dotOffBr.Get();
+        if (db) rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, dotY), i == step ? 4.2f * s : 3.0f * s, i == step ? 4.2f * s : 3.0f * s), db);
+    }
+
+    float btnH = 28.0f * s;
+    rcTourNext_ = D2D1::RectF(card.right - pad - 82.0f * s, by, card.right - pad, by + btnH);
+    if (step > 0) {
+        rcTourPrev_ = D2D1::RectF(rcTourNext_.left - 74.0f * s, by, rcTourNext_.left - 6.0f * s, by + btnH);
+        rcTourSkip_ = D2D1::RectF(rcTourPrev_.left - 58.0f * s, by, rcTourPrev_.left - 6.0f * s, by + btnH);
+    } else {
+        rcTourPrev_ = {};
+        rcTourSkip_ = D2D1::RectF(rcTourNext_.left - 58.0f * s, by, rcTourNext_.left - 6.0f * s, by + btnH);
+    }
+
+    DrawPillButton(rt, engine_, rcTourSkip_, Tr(lang, StrId::TourSkip), s, hoverTourBtn_ == 1, false, palette::kTextSecondary, false, 10.5f);
+    if (step > 0) {
+        DrawPillButton(rt, engine_, rcTourPrev_, Tr(lang, StrId::TourBack), s, hoverTourBtn_ == 2, false, palette::kAccentBlue, false, 10.5f);
+    }
+    DrawPillButton(rt, engine_, rcTourNext_, Tr(lang, step == 4 ? StrId::TourFinish : StrId::TourNext), s,
+                   hoverTourBtn_ == 3, true, palette::kAccentBlue, true, 10.5f);
+}
+
+// ============================================================================
+// Input Handling
+// ============================================================================
+
+void MainWindow::UpdateHover(float x, float y) {
+    if (tourActive_) {
+        int prev = hoverTourBtn_;
+        if (PtInRectF(rcTourSkip_, x, y)) hoverTourBtn_ = 1;
+        else if (tourStep_ > 0 && PtInRectF(rcTourPrev_, x, y)) hoverTourBtn_ = 2;
+        else if (PtInRectF(rcTourNext_, x, y)) hoverTourBtn_ = 3;
+        else hoverTourBtn_ = 0;
+        if (hoverTourBtn_ != prev) ::InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    int prev = hoverItemIdx_;
+    hoverItemIdx_ = -1;
+    for (int i = static_cast<int>(clickItems_.size()) - 1; i >= 0; --i) {
+        if (PtInRectF(clickItems_[static_cast<size_t>(i)].rect, x, y)) {
+            hoverItemIdx_ = i;
+            break;
+        }
+    }
+    if (hoverItemIdx_ != prev) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::HandleSliderDrag(float x) {
+    auto& st = config_.ActiveProfile().style;
+    if (activeSliderDrag_ == 1) {
+        float w = std::max(1.0f, rcOpacitySlider_.right - rcOpacitySlider_.left);
+        float t = std::clamp((x - rcOpacitySlider_.left) / w, 0.0f, 1.0f);
+        st.opacity = 0.15f + t * 0.85f;
+        overlays_.SetDefaultStyle(st);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (activeSliderDrag_ == 2) {
+        float w = std::max(1.0f, rcRadiusSlider_.right - rcRadiusSlider_.left);
+        float t = std::clamp((x - rcRadiusSlider_.left) / w, 0.0f, 1.0f);
+        st.cornerRadius = std::round(t * 32.0f);
+        overlays_.SetDefaultStyle(st);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::HandleHotkeyRecord(WPARAM vk) {
+    if (recordingHotkeySlot_ == 0) return;
+    if (vk == VK_ESCAPE) {
+        recordingHotkeySlot_ = 0;
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    if (vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN) {
+        return; // wait for main key
+    }
+
+    UINT mods = 0;
+    if (::GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+    if (::GetKeyState(VK_MENU) & 0x8000)    mods |= MOD_ALT;
+    if (::GetKeyState(VK_SHIFT) & 0x8000)   mods |= MOD_SHIFT;
+    if ((::GetKeyState(VK_LWIN) & 0x8000) || (::GetKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+    if (mods == 0) return; // Require at least one modifier for global hotkey safety
+
+    HotkeySpec spec;
+    spec.modifiers = mods;
+    spec.vk = static_cast<UINT>(vk);
+    spec.valid = true;
+    std::string formatted = FormatHotkeyString(spec);
+    if (formatted.empty()) return;
+
+    switch (static_cast<HotkeyId>(recordingHotkeySlot_)) {
+        case HotkeyId::PanicToggle:        config_.hotkeys.panicToggle = formatted; break;
+        case HotkeyId::RegionSnip:         config_.hotkeys.regionSnip = formatted; break;
+        case HotkeyId::WindowPicker:       config_.hotkeys.windowPicker = formatted; break;
+        case HotkeyId::PeekHold:           config_.hotkeys.peekHold = formatted; break;
+        case HotkeyId::DesktopIconsToggle: config_.hotkeys.desktopIconsToggle = formatted; break;
+    }
+    recordingHotkeySlot_ = 0;
+    hotkeys_.ApplyConfig(config_.hotkeys);
+    PersistConfig();
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::HandleClick(float x, float y) {
+    if (tourActive_) {
+        if (PtInRectF(rcTourSkip_, x, y)) {
+            tourActive_ = false;
+            config_.tourCompleted = true;
+            ::KillTimer(hwnd_, kTimerTourAnim);
+            PersistConfig();
+        } else if (tourStep_ > 0 && PtInRectF(rcTourPrev_, x, y)) {
+            --tourStep_;
+            activeTab_ = (tourStep_ <= 1) ? StudioTab::LiveShields : static_cast<StudioTab>(tourStep_ - 1);
+        } else if (PtInRectF(rcTourNext_, x, y)) {
+            if (tourStep_ >= 4) {
+                tourActive_ = false;
+                config_.tourCompleted = true;
+                activeTab_ = StudioTab::LiveShields;
+                ::KillTimer(hwnd_, kTimerTourAnim);
+                PersistConfig();
+            } else {
+                ++tourStep_;
+                activeTab_ = (tourStep_ <= 1) ? StudioTab::LiveShields : static_cast<StudioTab>(tourStep_ - 1);
+            }
+        }
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    customLabelBox_.focused = false;
+
+    if (activeTab_ == StudioTab::Appearance) {
+        if (PtInRectF(rcOpacitySlider_, x, y)) {
+            activeSliderDrag_ = 1;
+            ::SetCapture(hwnd_);
+            HandleSliderDrag(x);
+            return;
+        }
+        if (PtInRectF(rcRadiusSlider_, x, y)) {
+            activeSliderDrag_ = 2;
+            ::SetCapture(hwnd_);
+            HandleSliderDrag(x);
+            return;
+        }
+        if (customLabelBox_.HitTest(x, y)) {
+            customLabelBox_.focused = true;
+            customLabelBox_.caretPos = customLabelBox_.text.size();
+            caretVisible_ = true;
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+    }
+
+    // Check clickable UI items
+    for (int i = static_cast<int>(clickItems_.size()) - 1; i >= 0; --i) {
+        const auto item = clickItems_[static_cast<size_t>(i)];
+        if (!PtInRectF(item.rect, x, y)) continue;
+
+        switch (item.action) {
+            case kActLangAuto: config_.language = "auto"; SyncLanguageAndScale(); return;
+            case kActLangTr:   config_.language = "tr";   SyncLanguageAndScale(); return;
+            case kActLangEn:   config_.language = "en";   SyncLanguageAndScale(); return;
+            case kActScaleDown:
+                config_.uiScalePercent = ClampUiScalePercent(config_.uiScalePercent - 10);
+                SyncLanguageAndScale();
+                return;
+            case kActScaleReset:
+                config_.uiScalePercent = 100;
+                SyncLanguageAndScale();
+                return;
+            case kActScaleUp:
+                config_.uiScalePercent = ClampUiScalePercent(config_.uiScalePercent + 10);
+                SyncLanguageAndScale();
+                return;
+            case kActStartTour:
+                StartSpotlightTour();
+                return;
+            case kActWinMin:
+                ::ShowWindow(hwnd_, SW_MINIMIZE);
+                return;
+            case kActWinMax:
+                ::ShowWindow(hwnd_, ::IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+                return;
+            case kActWinClose:
+                HideToTray();
+                return;
+            case kActSelectTab:
+                SetActiveTab(static_cast<StudioTab>(item.index));
+                return;
+
+            // Live Shields
+            case kActPickWindow:
+                overlays_.StartWindowPicker([this](HWND) {
+                    RefreshOpenWindows();
+                });
+                return;
+            case kActDrawRegion:
+                overlays_.StartRegionSnip([this](const PinnedRegion&) {
+                    overlays_.SyncRegionsToProfile(config_.ActiveProfile());
+                    PersistConfig();
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                });
+                return;
+            case kActTogglePanic:
+                overlays_.TogglePanicVeil();
+                return;
+            case kActClearAll:
+                overlays_.ClearAllOverlays();
+                overlays_.SyncRegionsToProfile(config_.ActiveProfile());
+                PersistConfig();
+                return;
+            case kActRefreshWindows:
+                RefreshOpenWindows();
+                return;
+            case kActToggleWindowShield:
+                if (item.hwndArg) {
+                    if (overlays_.IsWindowShielded(item.hwndArg)) overlays_.RemoveWindowShield(item.hwndArg);
+                    else overlays_.AddWindowShield(item.hwndArg, nullptr, false);
+                }
+                return;
+            case kActToggleRegionClickThrough: {
+                auto regs = overlays_.GetActiveRegions();
+                for (const auto& r : regs) {
+                    if (r.id == item.strArg) {
+                        overlays_.SetRegionClickThrough(r.id, !r.clickThrough);
+                        overlays_.SyncRegionsToProfile(config_.ActiveProfile());
+                        PersistConfig();
+                        break;
+                    }
+                }
+                return;
+            }
+            case kActCycleRegionStyle:
+                overlays_.CycleRegionStyle(item.strArg);
+                overlays_.SyncRegionsToProfile(config_.ActiveProfile());
+                PersistConfig();
+                return;
+            case kActDeleteRegion:
+                overlays_.RemoveRegionVeil(item.strArg);
+                overlays_.SyncRegionsToProfile(config_.ActiveProfile());
+                PersistConfig();
+                return;
+
+            // Rules & Profiles
+            case kActSelectProfile:
+                ApplyProfileChange(item.strArg);
+                return;
+            case kActToggleAutoApply:
+                config_.autoApplyRules = !config_.autoApplyRules;
+                overlays_.SyncAutoRules(config_.ActiveProfile(), config_.autoApplyRules);
+                PersistConfig();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            case kActAddRule: {
+                AutoRule r;
+                char idBuf[32];
+                std::snprintf(idBuf, sizeof(idBuf), "rule_%u", static_cast<unsigned int>(::GetTickCount()));
+                r.id = idBuf;
+                r.enabled = true;
+                if (ShowRuleEditorDialog(hwnd_, hInst_, engine_, CurrentLang(), config_.uiScalePercent, config_.excludeFromCapture, r)) {
+                    config_.ActiveProfile().rules.push_back(std::move(r));
+                    overlays_.SyncAutoRules(config_.ActiveProfile(), config_.autoApplyRules);
+                    PersistConfig();
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return;
+            }
+            case kActToggleRuleEnabled: {
+                auto& rules = config_.ActiveProfile().rules;
+                if (item.index >= 0 && static_cast<size_t>(item.index) < rules.size()) {
+                    rules[static_cast<size_t>(item.index)].enabled = !rules[static_cast<size_t>(item.index)].enabled;
+                    overlays_.SyncAutoRules(config_.ActiveProfile(), config_.autoApplyRules);
+                    PersistConfig();
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return;
+            }
+            case kActEditRule: {
+                auto& rules = config_.ActiveProfile().rules;
+                if (item.index >= 0 && static_cast<size_t>(item.index) < rules.size()) {
+                    if (ShowRuleEditorDialog(hwnd_, hInst_, engine_, CurrentLang(), config_.uiScalePercent,
+                                             config_.excludeFromCapture, rules[static_cast<size_t>(item.index)])) {
+                        overlays_.SyncAutoRules(config_.ActiveProfile(), config_.autoApplyRules);
+                        PersistConfig();
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                }
+                return;
+            }
+            case kActDeleteRule: {
+                auto& rules = config_.ActiveProfile().rules;
+                if (item.index >= 0 && static_cast<size_t>(item.index) < rules.size()) {
+                    if (ShowThemedConfirmDialog(hwnd_, hInst_, engine_, CurrentLang(), config_.uiScalePercent,
+                                                config_.excludeFromCapture,
+                                                Tr(CurrentLang(), StrId::ConfirmDeleteRuleTitle),
+                                                Tr(CurrentLang(), StrId::ConfirmDeleteRuleBody), true)) {
+                        rules.erase(rules.begin() + item.index);
+                        overlays_.SyncAutoRules(config_.ActiveProfile(), config_.autoApplyRules);
+                        PersistConfig();
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                }
+                return;
+            }
+
+            // Appearance
+            case kActSelectStyle: {
+                auto& st = config_.ActiveProfile().style;
+                st.style = static_cast<VeilStyle>(item.index);
+                overlays_.SetDefaultStyle(st);
+                PersistConfig();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+            case kActPickPrimaryColor: {
+                auto& st = config_.ActiveProfile().style;
+                if (ShowHsvColorPickerDialog(hwnd_, hInst_, engine_, CurrentLang(), config_.uiScalePercent,
+                                             config_.excludeFromCapture, st.primaryColor)) {
+                    overlays_.SetDefaultStyle(st);
+                    PersistConfig();
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return;
+            }
+            case kActPickAccentColor: {
+                auto& st = config_.ActiveProfile().style;
+                if (ShowHsvColorPickerDialog(hwnd_, hInst_, engine_, CurrentLang(), config_.uiScalePercent,
+                                             config_.excludeFromCapture, st.accentColor)) {
+                    overlays_.SetDefaultStyle(st);
+                    PersistConfig();
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return;
+            }
+            case kActToggleShowBadge: {
+                auto& st = config_.ActiveProfile().style;
+                st.showBadge = !st.showBadge;
+                overlays_.SetDefaultStyle(st);
+                PersistConfig();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+
+            // Shortcuts & Presentation
+            case kActRecordHotkey:
+                recordingHotkeySlot_ = (recordingHotkeySlot_ == item.index) ? 0 : item.index;
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            case kActResetHotkeys:
+                config_.hotkeys = HotkeyConfig{};
+                recordingHotkeySlot_ = 0;
+                hotkeys_.ApplyConfig(config_.hotkeys);
+                PersistConfig();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            case kActToggleDesktopIcons:
+                ToggleDesktopIconsPresentation();
+                return;
+            case kActToggleFloatingPill:
+                ToggleFloatingPill();
+                return;
+            case kActToggleExcludeCapture:
+                config_.excludeFromCapture = !config_.excludeFromCapture;
+                SetWindowCaptureExclusion(hwnd_, config_.excludeFromCapture);
+                pill_.SetCaptureExcluded(config_.excludeFromCapture);
+                PersistConfig();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            case kActToggleStartMinimized:
+                config_.startMinimized = !config_.startMinimized;
+                PersistConfig();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            case kActDismissToast:
+                statusNotice_.clear();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            default:
+                return;
+        }
+    }
+
+    // Drag window if user clicked empty top bar area
+    if (y <= 54.0f * CurrentScale()) {
+        ::ReleaseCapture();
+        ::SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+    }
+}
+
+// ============================================================================
+// Window Procedure
+// ============================================================================
+
+LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    auto* self = reinterpret_cast<MainWindow*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    return self ? self->HandleMsg(msg, wp, lp) : ::DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT MainWindow::HandleMsg(UINT msg, WPARAM wp, LPARAM lp) {
+    if (msgTaskbarCreated_ != 0 && msg == msgTaskbarCreated_) {
+        tray_.RecreateAfterExplorerRestart();
+        return 0;
+    }
+    if (msgActivateExisting_ != 0 && msg == msgActivateExisting_) {
+        ShowAndFocus();
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_NCCALCSIZE: {
+            if (wp == TRUE && ::IsZoomed(hwnd_)) {
+                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+                HMONITOR mon = ::MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi = {};
+                mi.cbSize = sizeof(mi);
+                if (mon && ::GetMonitorInfoW(mon, &mi)) {
+                    params->rgrc[0] = mi.rcWork;
+                }
+            }
+            return 0;
+        }
+
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+            float s = CurrentScale();
+            mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(780.0f * s));
+            mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(540.0f * s));
+            return 0;
+        }
+
+        case WM_NCHITTEST: {
+            if (::IsZoomed(hwnd_)) return HTCLIENT;
+            RECT wr = {};
+            ::GetWindowRect(hwnd_, &wr);
+            int x = static_cast<short>(LOWORD(lp));
+            int y = static_cast<short>(HIWORD(lp));
+            const int b = 6;
+            bool left = x < wr.left + b;
+            bool right = x >= wr.right - b;
+            bool top = y < wr.top + b;
+            bool bottom = y >= wr.bottom - b;
+            if (top && left) return HTTOPLEFT;
+            if (top && right) return HTTOPRIGHT;
+            if (bottom && left) return HTBOTTOMLEFT;
+            if (bottom && right) return HTBOTTOMRIGHT;
+            if (left) return HTLEFT;
+            if (right) return HTRIGHT;
+            if (top) return HTTOP;
+            if (bottom) return HTBOTTOM;
+            return HTCLIENT;
+        }
+
+        case WM_DPICHANGED: {
+            dpi_ = HIWORD(wp);
+            const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+            if (suggested) {
+                ::SetWindowPos(hwnd_, nullptr,
+                               suggested->left, suggested->top,
+                               suggested->right - suggested->left,
+                               suggested->bottom - suggested->top,
+                               SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            canvas_.Release();
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+
+        case WM_SIZE: {
+            int w = LOWORD(lp);
+            int h = HIWORD(lp);
+            if (w > 0 && h > 0) {
+                canvas_.Resize(w, h);
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps = {};
+            ::BeginPaint(hwnd_, &ps);
+            Paint();
+            ::EndPaint(hwnd_, &ps);
+            return 0;
+        }
+
+        case WM_TIMER: {
+            if (wp == kTimerCaret) {
+                caretVisible_ = !caretVisible_;
+                if (customLabelBox_.focused) ::InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (wp == kTimerTourAnim && tourActive_) {
+                tourAnimPhase_ += 1.0f;
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (wp == kTimerPeekPoll) {
+                bool held = IsHotkeyHeldAsync(hotkeys_.GetSpec(HotkeyId::PeekHold));
+                overlays_.SetPeekActive(held);
+            }
+            return 0;
+        }
+
+        case WM_HOTKEY: {
+            switch (static_cast<HotkeyId>(wp)) {
+                case HotkeyId::PanicToggle:
+                    overlays_.TogglePanicVeil();
+                    break;
+                case HotkeyId::RegionSnip:
+                    overlays_.StartRegionSnip([this](const PinnedRegion&) {
+                        overlays_.SyncRegionsToProfile(config_.ActiveProfile());
+                        PersistConfig();
+                    });
+                    break;
+                case HotkeyId::WindowPicker:
+                    overlays_.StartWindowPicker([this](HWND) { RefreshOpenWindows(); });
+                    break;
+                case HotkeyId::PeekHold:
+                    overlays_.SetPeekActive(true);
+                    break;
+                case HotkeyId::DesktopIconsToggle:
+                    ToggleDesktopIconsPresentation();
+                    break;
+            }
+            return 0;
+        }
+
+        case kWmTrayIcon:
+            tray_.HandleTrayMessage(lp, CurrentLang(), config_, overlays_.IsPanicActive(), config_.desktopIconsHidden);
+            return 0;
+
+        case WM_MOUSEMOVE: {
+            if (!mouseTracked_) {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd_, 0};
+                if (::TrackMouseEvent(&tme)) mouseTracked_ = true;
+            }
+            float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
+            float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+            if (activeSliderDrag_ != 0) {
+                HandleSliderDrag(x);
+                return 0;
+            }
+            UpdateHover(x, y);
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            mouseTracked_ = false;
+            if (hoverItemIdx_ != -1 || hoverTourBtn_ != 0) {
+                hoverItemIdx_ = -1;
+                hoverTourBtn_ = 0;
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            if (activeSliderDrag_ != 0) {
+                activeSliderDrag_ = 0;
+                PersistConfig();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                POINT pt = {};
+                ::GetCursorPos(&pt);
+                ::ScreenToClient(hwnd_, &pt);
+                float fx = static_cast<float>(pt.x);
+                float fy = static_cast<float>(pt.y);
+                LPWSTR cur = IDC_ARROW;
+                if (!tourActive_ && activeTab_ == StudioTab::Appearance && customLabelBox_.HitTest(fx, fy)) {
+                    cur = IDC_IBEAM;
+                } else if (hoverItemIdx_ >= 0 || hoverTourBtn_ != 0 ||
+                           (!tourActive_ && activeTab_ == StudioTab::Appearance &&
+                            (PtInRectF(rcOpacitySlider_, fx, fy) || PtInRectF(rcRadiusSlider_, fx, fy)))) {
+                    cur = IDC_HAND;
+                }
+                ::SetCursor(::LoadCursorW(nullptr, cur));
+                return TRUE;
+            }
+            break;
+
+        case WM_LBUTTONDOWN: {
+            float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
+            float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+            HandleClick(x, y);
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            if (activeSliderDrag_ != 0) {
+                activeSliderDrag_ = 0;
+                ::ReleaseCapture();
+                PersistConfig();
+            }
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL: {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            POINT pt = {static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+            ::ScreenToClient(hwnd_, &pt);
+            float fx = static_cast<float>(pt.x);
+            float fy = static_cast<float>(pt.y);
+
+            if (activeTab_ == StudioTab::LiveShields) {
+                if (PtInRectF(rcRegListArea_, fx, fy) && maxRegionsScrollY_ > 0.0f) {
+                    regionsScrollY_ = std::clamp(regionsScrollY_ - static_cast<float>(delta) * 0.4f, 0.0f, maxRegionsScrollY_);
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                } else if (maxScrollY_ > 0.0f) {
+                    scrollOffsetY_ = std::clamp(scrollOffsetY_ - static_cast<float>(delta) * 0.4f, 0.0f, maxScrollY_);
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+            } else if (activeTab_ == StudioTab::RulesProfiles && maxRulesScrollY_ > 0.0f) {
+                rulesScrollY_ = std::clamp(rulesScrollY_ - static_cast<float>(delta) * 0.4f, 0.0f, maxRulesScrollY_);
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_CHAR: {
+            if (customLabelBox_.focused && activeTab_ == StudioTab::Appearance) {
+                if (customLabelBox_.HandleChar(static_cast<wchar_t>(wp))) {
+                    config_.ActiveProfile().style.customLabel = WideToUtf8(customLabelBox_.text);
+                    overlays_.SetDefaultStyle(config_.ActiveProfile().style);
+                    PersistConfig();
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+            }
+            return 0;
+        }
+
+        case WM_KEYDOWN: {
+            if (recordingHotkeySlot_ != 0) {
+                HandleHotkeyRecord(wp);
+                return 0;
+            }
+            if (tourActive_ && wp == VK_ESCAPE) {
+                tourActive_ = false;
+                config_.tourCompleted = true;
+                ::KillTimer(hwnd_, kTimerTourAnim);
+                PersistConfig();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (customLabelBox_.focused && activeTab_ == StudioTab::Appearance) {
+                if (customLabelBox_.HandleKeyDown(wp, hwnd_)) {
+                    config_.ActiveProfile().style.customLabel = WideToUtf8(customLabelBox_.text);
+                    overlays_.SetDefaultStyle(config_.ActiveProfile().style);
+                    PersistConfig();
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            if (wp == VK_F5 && activeTab_ == StudioTab::LiveShields) {
+                RefreshOpenWindows();
+                return 0;
+            }
+            // Ctrl + +/-/0 UI Scale & Ctrl+1..4 Tab shortcuts
+            if (::GetKeyState(VK_CONTROL) & 0x8000) {
+                if (wp >= '1' && wp <= '4' && !tourActive_) {
+                    SetActiveTab(static_cast<StudioTab>(wp - '1'));
+                    return 0;
+                }
+                if (wp == VK_OEM_PLUS || wp == VK_ADD) {
+                    config_.uiScalePercent = ClampUiScalePercent(config_.uiScalePercent + 10);
+                    SyncLanguageAndScale();
+                    return 0;
+                }
+                if (wp == VK_OEM_MINUS || wp == VK_SUBTRACT) {
+                    config_.uiScalePercent = ClampUiScalePercent(config_.uiScalePercent - 10);
+                    SyncLanguageAndScale();
+                    return 0;
+                }
+                if (wp == '0' || wp == VK_NUMPAD0) {
+                    config_.uiScalePercent = 100;
+                    SyncLanguageAndScale();
+                    return 0;
+                }
+            }
+            break;
+        }
+
+        case WM_CLOSE:
+            if (!quitting_) {
+                HideToTray();
+                return 0;
+            }
+            break;
+
+        case WM_QUERYENDSESSION:
+        case WM_ENDSESSION:
+            if (config_.desktopIconsHidden) {
+                SetDesktopIconsHidden(false, config_);
+            }
+            return TRUE;
+
+        case WM_DESTROY:
+            ::KillTimer(hwnd_, kTimerCaret);
+            ::KillTimer(hwnd_, kTimerTourAnim);
+            ::KillTimer(hwnd_, kTimerPeekPoll);
+            if (config_.desktopIconsHidden) {
+                SetDesktopIconsHidden(false, config_);
+            }
+            hotkeys_.UnregisterAll();
+            tracker_.StopHooks();
+            tray_.Remove();
+            pill_.Destroy();
+            overlays_.Shutdown();
+            canvas_.Release();
+            hwnd_ = nullptr;
+            ::PostQuitMessage(0);
+            return 0;
+
+        default:
+            break;
+    }
+    return ::DefWindowProcW(hwnd_, msg, wp, lp);
+}
+
+} // namespace veil

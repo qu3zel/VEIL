@@ -1,0 +1,22 @@
+# Build directories & artifacts
+build/
+build_cmake/
+out/
+.vs/
+*.exe
+*.obj
+*.o
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.user
+*.log
+
+# IDE / OS junk
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+*.swp
